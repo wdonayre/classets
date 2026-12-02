@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import { api, ago, bytes, type Browse, type Folder, type PendingPairing, type UiState } from './api';
+import { api, ago, bytes, type Browse, type Folder, type PendingPairing, type Prefs, type UiState } from './api';
 import './App.css';
 
 function Mark({ size = 28 }: { size?: number }) {
@@ -181,11 +181,96 @@ function friendlyError(e: string): string {
 
 // ---- Desktop ----------------------------------------------------------------------------------
 
+function useDesktopPrefs() {
+    const [prefs, setPrefs] = useState<Prefs | null>(null);
+    const load = () => api.prefs().then(setPrefs).catch(() => undefined);
+    useEffect(() => {
+        load();
+        const t = setInterval(load, 15000);
+        return () => clearInterval(t);
+    }, []);
+    return [prefs, setPrefs, load] as const;
+}
+
+function UpdateBanner({ prefs }: { prefs: Prefs | null }) {
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    if (prefs?.update.state !== 'ready') return null;
+    return (
+        <div className="card row hero" role="status">
+            <span className="dot big pulse" />
+            <div style={{ flex: 1 }}>
+                <h2>Classets {prefs.update.version} is ready</h2>
+                <div className="sup">Restarting takes a few seconds. Syncing picks up where it left off.</div>
+                {error && <p className="err">{error}</p>}
+            </div>
+            <button type="button" className="btn btn-p" disabled={busy} onClick={async () => { setBusy(true); setError(''); await api.installUpdate().catch((e) => setError(String(e))); setBusy(false); }}>
+                {busy ? 'Restarting…' : 'Restart now'}
+            </button>
+        </div>
+    );
+}
+
+function AppPrefs({ os, prefs, setPrefs, reload }: { os: string; prefs: Prefs | null; setPrefs: (p: Prefs) => void; reload: () => void }) {
+    const [checking, setChecking] = useState(false);
+    const [error, setError] = useState('');
+    if (!prefs) return null;
+    const u = prefs.update;
+    const updateLine = u.state === 'checking' ? 'Checking…'
+        : u.state === 'downloading' ? `Downloading ${u.version}…`
+        : u.state === 'ready' ? `${u.version} is downloaded and ready`
+        : u.state === 'none' ? `Up to date · checked ${ago(u.last_checked)}`
+        : u.state === 'error' ? (u.error ?? 'Last check failed')
+        : 'Checks every 6 hours';
+    return (
+        <>
+            <h2>This computer</h2>
+            <div className="card list">
+                <label className="list-row" style={{ cursor: 'pointer' }}>
+                    <span style={{ flex: 1 }}>
+                        <span className="h3 block">Start Classets when you sign in</span>
+                        <span className="sup block">Opens in the {os === 'macos' ? 'menu bar' : 'tray'}, so syncing carries on without the window.</span>
+                    </span>
+                    <input type="checkbox" role="switch" className="switch" checked={prefs.autostart}
+                        onChange={async (e) => {
+                            const on = e.currentTarget.checked;
+                            setError('');
+                            try { await api.setAutostart(on); } catch (x) { setError(String(x)); }
+                            reload();
+                        }} />
+                </label>
+            </div>
+            <h2>Updates</h2>
+            <div className="card list">
+                <div className="list-row">
+                    <span style={{ flex: 1 }}>
+                        <span className="h3 block">Classets {prefs.version}</span>
+                        <span className="sup block">{prefs.updates_available ? updateLine : prefs.updates_note}</span>
+                    </span>
+                    {prefs.updates_available && u.state !== 'ready' && (
+                        <button type="button" className="btn" disabled={checking || u.state === 'checking' || u.state === 'downloading'}
+                            onClick={async () => {
+                                setChecking(true); setError('');
+                                try { setPrefs(await api.checkUpdate()); } catch (x) { setError(String(x)); reload(); }
+                                setChecking(false);
+                            }}>
+                            {checking ? 'Checking…' : 'Check now'}
+                        </button>
+                    )}
+                </div>
+                {prefs.updates_available && <div className="list-row sup">New versions download in the background and are checked against Classets' signature before they install.</div>}
+            </div>
+            {error && <p className="err">{error}</p>}
+        </>
+    );
+}
+
 function Desktop({ s, refresh }: { s: UiState; refresh: () => void }) {
     const [tab, setTab] = useState<'status' | 'folders' | 'settings'>('status');
     const [folders, setFolders] = useState<Folder[] | null>(null);
     const [busy, setBusy] = useState(false);
     const report = s.status?.last_report;
+    const [prefs, setPrefs, reloadPrefs] = useDesktopPrefs();
 
     useEffect(() => {
         if (tab === 'folders') api.folders().then(setFolders).catch(() => setFolders([]));
@@ -211,6 +296,7 @@ function Desktop({ s, refresh }: { s: UiState; refresh: () => void }) {
             <main className="panel grow">
                 {tab === 'status' && (
                     <>
+                        <UpdateBanner prefs={prefs} />
                         <div className="card row hero">
                             <span className={`dot big ${s.paused ? 'warn' : s.status?.last_error ? 'err' : 'ok'}`} />
                             <div style={{ flex: 1 }}>
@@ -265,6 +351,8 @@ function Desktop({ s, refresh }: { s: UiState; refresh: () => void }) {
                             <div className="list-row"><span className="sub" style={{ width: 140 }}>Sync folder</span><span className="mono">{s.sync_root}</span></div>
                             <div className="list-row"><span className="sub" style={{ width: 140 }}>Device ID</span><span className="mono">{s.status?.device_id}</span></div>
                         </div>
+                        <UpdateBanner prefs={prefs} />
+                        <AppPrefs os={s.os} prefs={prefs} setPrefs={setPrefs} reload={reloadPrefs} />
                         <p className="sup">Closing the window keeps Classets syncing in the tray. Use the tray menu to quit.</p>
                         <SignOutButton label="Sign this device out" onDone={refresh} />
                     </>

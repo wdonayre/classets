@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager, State};
 use tokio::sync::{oneshot, Mutex};
 
+#[cfg(desktop)]
+mod desktop;
+
 const MAX_LOG: usize = 50;
 
 #[derive(Default)]
@@ -217,6 +220,8 @@ async fn pair_poll(state: State<'_, AppState>, app: AppHandle) -> Result<String,
                 *state.me.lock().await = api.me().await.ok();
             }
             push_log(&state, "This device was approved.".into(), true).await;
+            #[cfg(desktop)]
+            desktop::autostart_first_time(&app, &data_dir(&state));
             start_loop(&app, eng).await;
             Ok("approved".into())
         }
@@ -349,6 +354,34 @@ async fn sign_out(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[cfg(desktop)]
+#[tauri::command]
+async fn prefs(app: AppHandle) -> Result<desktop::Prefs, String> {
+    desktop::prefs(&app).await
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
+    desktop::set_autostart(&app, on)?;
+    // The person decided; don't turn it back on by itself later.
+    let _ = std::fs::write(data_dir(&app.state::<AppState>()).join("autostart-decided"), b"1");
+    Ok(())
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<desktop::Prefs, String> {
+    desktop::check(&app).await?;
+    desktop::prefs(&app).await
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    desktop::install(&app).await
+}
+
+#[cfg(desktop)]
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tauri::tray::TrayIconBuilder;
@@ -367,12 +400,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .on_menu_event(|app, event| {
             let app = app.clone();
             match event.id.as_ref() {
-                "open" => {
-                    if let Some(w) = app.get_webview_window("main") {
-                        let _ = w.show();
-                        let _ = w.set_focus();
-                    }
-                }
+                "open" => desktop::show_window(&app),
                 "sync" => {
                     tauri::async_runtime::spawn(async move {
                         let state = app.state::<AppState>();
@@ -413,7 +441,10 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = desktop::plugins(builder);
+    builder
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
         .setup(|app| {
@@ -454,8 +485,20 @@ pub fn run() {
                 });
             }
 
+            #[cfg(not(desktop))]
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+            }
             #[cfg(desktop)]
-            setup_tray(app)?;
+            {
+                setup_tray(app)?;
+                // The window starts hidden (tauri.conf.json). Started by the login item, it
+                // stays in the tray until someone opens it; otherwise show it now.
+                if !desktop::started_at_login() {
+                    desktop::show_window(app.handle());
+                }
+                desktop::spawn_checks(app.handle());
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -483,7 +526,15 @@ pub fn run() {
             pending_pairings,
             lookup_pairing,
             decide_pairing,
-            sign_out
+            sign_out,
+            #[cfg(desktop)]
+            prefs,
+            #[cfg(desktop)]
+            set_autostart,
+            #[cfg(desktop)]
+            check_update,
+            #[cfg(desktop)]
+            install_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Classets app");

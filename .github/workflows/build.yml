@@ -4,8 +4,14 @@
 # installers on all three systems. The installers are attached to the run as downloads
 # (Actions → the run → Artifacts) for 14 days.
 #
-# Pushing a tag like `app-v0.5.0` also puts the installers on a draft GitHub Release.
-# Code signing and auto-updates are not set up yet; macOS and Windows will warn on install.
+# Pushing a tag like `app-v0.5.0` builds that version and puts the installers on a draft
+# GitHub Release, with `latest.json` (the update feed). Publishing the draft is what sends the
+# update to everyone: the app reads releases/latest/download/latest.json.
+#
+# Update files are signed only when the repo has the secrets TAURI_SIGNING_PRIVATE_KEY and
+# TAURI_SIGNING_PRIVATE_KEY_PASSWORD (made with `pnpm tauri signer generate`). Without them the
+# installers still build, just without update files. Code signing (Apple, Windows) is not set
+# up yet; macOS and Windows will warn on install.
 name: Build desktop app
 
 on:
@@ -78,12 +84,22 @@ jobs:
 
       - name: Build installers
         shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          if [ -n "${{ matrix.target }}" ]; then
-            pnpm tauri build --target "${{ matrix.target }}"
-          else
-            pnpm tauri build
-          fi
+          # A tag app-vX.Y.Z builds version X.Y.Z; other builds keep tauri.conf.json's version.
+          version=""
+          case "$GITHUB_REF" in refs/tags/app-v*) version="${GITHUB_REF#refs/tags/app-v}" ;; esac
+          updater=false
+          [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] && updater=true
+          config="{\"bundle\":{\"createUpdaterArtifacts\":$updater}"
+          [ -n "$version" ] && config="$config,\"version\":\"$version\""
+          config="$config}"
+          echo "Build config: $config"
+          args=(--config "$config")
+          [ -n "${{ matrix.target }}" ] && args+=(--target "${{ matrix.target }}")
+          pnpm tauri build "${args[@]}"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -97,6 +113,8 @@ jobs:
             ${{ matrix.bundle }}/appimage/*.AppImage
             ${{ matrix.bundle }}/deb/*.deb
             ${{ matrix.bundle }}/rpm/*.rpm
+            ${{ matrix.bundle }}/macos/*.app.tar.gz
+            ${{ matrix.bundle }}/**/*.sig
 
   release:
     name: Draft release
@@ -110,11 +128,51 @@ jobs:
         with:
           path: installers
           merge-multiple: true
+      - name: Put every file in one folder
+        run: |
+          mkdir release
+          find installers -type f -exec mv {} release/ \;
+          ls -la release
+      - name: Write the update feed (latest.json)
+        run: |
+          python3 - <<'PY'
+          import glob, json, os, datetime
+          tag = os.environ["GITHUB_REF_NAME"]
+          base = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}/"
+          def entry(pattern):
+              files = glob.glob(f"release/{pattern}")
+              if not files or not os.path.exists(files[0] + ".sig"):
+                  return None
+              name = os.path.basename(files[0])
+              return {"signature": open(files[0] + ".sig").read().strip(), "url": base + name}
+          platforms = {}
+          mac = entry("*.app.tar.gz")
+          if mac:
+              platforms["darwin-aarch64"] = mac
+              platforms["darwin-x86_64"] = mac
+          win = entry("*-setup.exe")
+          if win:
+              platforms["windows-x86_64"] = win
+          linux = entry("*.AppImage")
+          if linux:
+              platforms["linux-x86_64"] = linux
+          if not platforms:
+              print("No signed update files (signing secrets not set); skipping latest.json")
+          else:
+              feed = {
+                  "version": tag.removeprefix("app-v"),
+                  "notes": f"Classets {tag.removeprefix('app-v')}",
+                  "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "platforms": platforms,
+              }
+              json.dump(feed, open("release/latest.json", "w"), indent=2)
+              print(json.dumps(feed, indent=2))
+          PY
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" installers/* \
+          gh release create "${GITHUB_REF_NAME}" release/* \
             --repo "${GITHUB_REPOSITORY}" --draft \
             --title "Classets ${GITHUB_REF_NAME#app-}" \
-            --notes "Unsigned test build. macOS: right-click the app and choose Open. Windows: More info, then Run anyway."
+            --notes "Test build, not code-signed yet. macOS: right-click the app and choose Open. Windows: More info, then Run anyway. Publishing this release sends it to every installed copy as an update."

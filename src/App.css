@@ -132,3 +132,11 @@ h2 { margin: 4px 0 0; font-size: 16px; line-height: 22px; font-weight: 600; }
 .mtabs button.on { color: var(--color-text-primary); font-weight: 700; }
 .ficon { width: 40px; height: 40px; border-radius: 8px; background: var(--color-background-muted); display: grid; place-items: center; flex: none; font-size: 10px; color: var(--color-text-secondary); }
 .thumb { width: 40px; height: 40px; border-radius: 8px; object-fit: cover; flex: none; }
+
+/* On/off switch built on a native checkbox (keeps keyboard + screen reader behaviour). */
+.switch { appearance: none; width: 36px; height: 20px; border-radius: 9999px; background: var(--color-border-emphasized); position: relative; cursor: pointer; flex: none; margin: 0; transition: background .15s; }
+.switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 9999px; background: #fff; box-shadow: 0 1px 2px #0003; transition: transform .15s; }
+.switch:checked { background: var(--color-accent); }
+.switch:checked::after { transform: translateX(16px); }
+.switch:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { .switch, .switch::after { transition: none; } }

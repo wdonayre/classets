@@ -17,7 +17,14 @@ export interface Browse {
 }
 export interface PendingPairing { user_code: string; name: string; os: string; kind: string; requested_by?: string; created_at?: string }
 
+export interface UpdateInfo { state: '' | 'idle' | 'checking' | 'downloading' | 'ready' | 'none' | 'error'; version: string | null; notes: string | null; last_checked: string | null; error: string | null }
+export interface Prefs { version: string; autostart: boolean; updates_available: boolean; updates_note: string | null; update: UpdateInfo }
+
 export const api = {
+    prefs: () => invoke<Prefs>('prefs'),
+    setAutostart: (on: boolean) => invoke<void>('set_autostart', { on }),
+    checkUpdate: () => invoke<Prefs>('check_update'),
+    installUpdate: () => invoke<void>('install_update'),
     state: () => invoke<UiState>('app_state'),
     configure: (serverUrl: string, deviceName: string, syncRoot: string) =>
         invoke<void>('configure', { serverUrl, deviceName, syncRoot }),

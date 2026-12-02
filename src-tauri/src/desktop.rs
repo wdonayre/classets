@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager, Runtime};
-use tauri_plugin_autostart::{MacosLauncher, ManagerExt as _};
+#[cfg(target_os = "macos")]
+use tauri_plugin_autostart::MacosLauncher;
+use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::sync::Mutex;
 
@@ -47,10 +49,14 @@ pub struct Prefs {
 }
 
 pub fn plugins<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    let autostart = tauri_plugin_autostart::Builder::new().args([AUTOSTART_ARG]);
+    // The launcher choice only exists in the macOS build of the plugin.
+    #[cfg(target_os = "macos")]
+    let autostart = autostart.macos_launcher(MacosLauncher::LaunchAgent);
     builder
         // Must be first: a second launch hands over to the running copy and quits.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_window(app)))
-        .plugin(tauri_plugin_autostart::Builder::new().args([AUTOSTART_ARG]).macos_launcher(MacosLauncher::LaunchAgent).build())
+        .plugin(autostart.build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Updates::default())
 }

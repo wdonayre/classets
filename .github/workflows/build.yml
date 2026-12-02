@@ -1,0 +1,120 @@
+# Builds the Classets desktop app on Windows, macOS and Linux.
+#
+# Every push to main and every pull request: run the sync engine's tests and build unsigned
+# installers on all three systems. The installers are attached to the run as downloads
+# (Actions → the run → Artifacts) for 14 days.
+#
+# Pushing a tag like `app-v0.5.0` also puts the installers on a draft GitHub Release.
+# Code signing and auto-updates are not set up yet; macOS and Windows will warn on install.
+name: Build desktop app
+
+on:
+  push:
+    branches: [main]
+    tags: ["app-v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            target: ""
+            bundle: target/release/bundle
+          - name: macOS (Apple Silicon + Intel)
+            os: macos-latest
+            target: universal-apple-darwin
+            bundle: target/universal-apple-darwin/release/bundle
+          - name: Linux
+            os: ubuntu-22.04
+            target: ""
+            bundle: target/release/bundle
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev patchelf file
+
+      - name: Rust (version from rust-toolchain.toml)
+        shell: bash
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          if [ "${{ matrix.target }}" = "universal-apple-darwin" ]; then
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          fi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Test the sync engine
+        run: cargo test -p classets-core --locked
+
+      - name: Build installers
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            pnpm tauri build --target "${{ matrix.target }}"
+          else
+            pnpm tauri build
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: classets-${{ runner.os }}
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            ${{ matrix.bundle }}/dmg/*.dmg
+            ${{ matrix.bundle }}/msi/*.msi
+            ${{ matrix.bundle }}/nsis/*.exe
+            ${{ matrix.bundle }}/appimage/*.AppImage
+            ${{ matrix.bundle }}/deb/*.deb
+            ${{ matrix.bundle }}/rpm/*.rpm
+
+  release:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/app-v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: installers
+          merge-multiple: true
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" installers/* \
+            --repo "${GITHUB_REPOSITORY}" --draft \
+            --title "Classets ${GITHUB_REF_NAME#app-}" \
+            --notes "Unsigned test build. macOS: right-click the app and choose Open. Windows: More info, then Run anyway."

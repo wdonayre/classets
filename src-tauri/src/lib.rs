@@ -485,17 +485,16 @@ pub fn run() {
                 });
             }
 
-            #[cfg(not(desktop))]
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.show();
-            }
             #[cfg(desktop)]
             {
                 setup_tray(app)?;
-                // The window starts hidden (tauri.conf.json). Started by the login item, it
-                // stays in the tray until someone opens it; otherwise show it now.
-                if !desktop::started_at_login() {
-                    desktop::show_window(app.handle());
+                // Started by the login item, Classets stays in the tray until someone opens it.
+                // The window is created visible on purpose: on macOS a window created hidden
+                // never draws its page when shown later, so we hide it here instead.
+                if desktop::started_at_login() {
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.hide();
+                    }
                 }
                 desktop::spawn_checks(app.handle());
             }

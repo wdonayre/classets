@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{NaiveDate, SecondsFormat, Utc};
@@ -18,6 +18,7 @@ use crate::api::{
     PairPoll, PairStartRequest,
 };
 use crate::crypto::{CryptoError, DeviceKey};
+use crate::direct::{self, DirectError, DirectNode};
 use crate::index::{FileRow, Index};
 use crate::scan::{self, Known, LocalFile, abs_path, normalize, rel_path};
 use crate::secrets::{CachedStore, FileStore, SecretError, SecretStore, keys};
@@ -52,6 +53,9 @@ pub enum EngineError {
     Watch(#[from] notify::Error),
     #[error("config: {0}")]
     Config(String),
+    /// The file lives on devices only and none that has it is reachable now; retried later.
+    #[error("waiting for a device that has it ({0})")]
+    Waiting(String),
 }
 
 impl From<ApiError> for EngineError {
@@ -142,6 +146,9 @@ pub struct SyncReport {
     pub downloaded: u32,
     pub deleted: u32,
     pub conflicts: u32,
+    /// Files that only another device has, none of which is reachable right now.
+    #[serde(default)]
+    pub waiting: u32,
     pub errors: Vec<String>,
 }
 
@@ -165,6 +172,8 @@ pub struct Engine {
     index: Mutex<Index>,
     last_error: Mutex<Option<String>>,
     pass_lock: tokio::sync::Mutex<()>,
+    /// Direct sync endpoint while [`Engine::run_loop`] runs.
+    direct: Mutex<Option<Arc<DirectNode>>>,
 }
 
 impl Engine {
@@ -194,6 +203,7 @@ impl Engine {
             index: Mutex::new(index),
             last_error: Mutex::new(None),
             pass_lock: tokio::sync::Mutex::new(()),
+            direct: Mutex::new(None),
         })
     }
 
@@ -331,8 +341,12 @@ impl Engine {
             pending_down: 0,
             local_bytes,
         };
-        match self.api()?.heartbeat(&hb).await {
-            Ok(()) => Ok(()),
+        let api = self.api()?;
+        match api.heartbeat(&hb).await {
+            Ok(()) => {
+                self.direct_hello(&api).await;
+                Ok(())
+            }
             Err(ApiError::Revoked { wipe }) => {
                 self.handle_revoked(wipe)?;
                 Err(EngineError::Revoked { wipe })
@@ -369,6 +383,45 @@ impl Engine {
             })?;
         watcher.watch(&self.config.sync_root, notify::RecursiveMode::Recursive)?;
 
+        // Direct sync: listen for peers while the loop runs. Without it, sync still works
+        // through the cloud; direct-only files then wait.
+        let node = self.auth().ok().and_then(|a| {
+            match DirectNode::start(&a.device_id, a.key, direct::ANY, true) {
+                Ok(n) => Some(Arc::new(n)),
+                Err(e) => {
+                    *lock(&self.last_error) = Some(format!("direct sync off: {e}"));
+                    None
+                }
+            }
+        });
+        *lock(&self.direct) = node.clone();
+        let files = |sha: &str, size: u64| {
+            self.with_index(|i| i.find_synced(sha, size))
+                .ok()
+                .flatten()
+                .map(|p| abs_path(&self.config.sync_root, &p))
+                .filter(|p| p.is_file())
+        };
+        let serving = async {
+            match &node {
+                Some(n) => n.serve(&files).await,
+                None => std::future::pending().await,
+            }
+        };
+        let result = tokio::select! {
+            r = self.watch_loop(&mut shutdown, &mut rx, &on_report) => r,
+            () = serving => Ok(()),
+        };
+        *lock(&self.direct) = None;
+        result
+    }
+
+    async fn watch_loop(
+        &self,
+        shutdown: &mut std::pin::Pin<&mut impl Future<Output = ()>>,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+        on_report: &impl Fn(&SyncReport),
+    ) -> Result<(), EngineError> {
         loop {
             match self.sync_once().await {
                 Ok(r) => {
@@ -383,13 +436,13 @@ impl Engine {
                 return Err(e);
             }
             tokio::select! {
-                _ = &mut shutdown => return Ok(()),
+                _ = shutdown.as_mut() => return Ok(()),
                 _ = tokio::time::sleep(IDLE_WAIT) => {}
                 Some(()) = rx.recv() => {
                     // Debounce: wait until the tree is quiet for DEBOUNCE.
                     loop {
                         tokio::select! {
-                            _ = &mut shutdown => return Ok(()),
+                            _ = shutdown.as_mut() => return Ok(()),
                             r = tokio::time::timeout(DEBOUNCE, rx.recv()) => {
                                 if !matches!(r, Ok(Some(()))) { break; }
                             }
@@ -487,6 +540,7 @@ impl Engine {
         folders: &[Folder],
         report: &mut SyncReport,
     ) -> Result<(), EngineError> {
+        self.retry_waiting(api, folders, report).await?;
         let mut cursor: i64 = self
             .with_index(|i| i.get_state(CURSOR_KEY))?
             .and_then(|s| s.parse().ok())
@@ -497,7 +551,15 @@ impl Engine {
                 let path = normalize(&change.path);
                 let synced = folders.iter().any(|f| f.is_synced() && f.contains(&path));
                 if synced && !scan::skipped(&path, false) {
-                    if let Err(e) = self.apply_change(api, change, &path, report).await {
+                    // A newer change for this path replaces one that was waiting.
+                    self.with_index(|i| i.pending_remove(&path))?;
+                    let applied = self.apply_change(api, change, &path, report).await;
+                    if let Err(EngineError::Waiting(_)) = &applied {
+                        // Only another device has it: remember it and keep going.
+                        let json = serde_json::to_string(change).unwrap_or_default();
+                        self.with_index(|i| i.pending_put(&path, &json))?;
+                        report.waiting += 1;
+                    } else if let Err(e) = applied {
                         // Stop at the first failure so the change is retried next pass.
                         Self::soft(report, &format!("pull {path}"), e)?;
                         self.with_index(|i| i.set_state(CURSOR_KEY, &cursor.to_string()))?;
@@ -579,7 +641,7 @@ impl Engine {
                 self.with_index(|i| i.upsert(&r))?;
             }
             None => {
-                self.download_to(api, c.version_id, path, Some(&remote_sha))
+                self.download_to(api, c.version_id, path, Some(&remote_sha), c.stored)
                     .await?;
                 report.downloaded += 1;
             }
@@ -587,14 +649,29 @@ impl Engine {
                 let local_edits = row
                     .as_ref()
                     .is_none_or(|r| r.synced_sha256.as_deref() != Some(sha.as_str()));
+                // Fetch first, so a file that has to wait for a device keeps its local copy.
+                let tmp_name = format!("{path}.classets-incoming.tmp");
+                self.download_to(api, c.version_id, &tmp_name, Some(&remote_sha), c.stored)
+                    .await?;
+                self.with_index(|i| i.remove(&tmp_name))?;
                 if local_edits {
                     // Both changed: keep both. Local becomes a conflict copy, pushed later.
                     let conflict = self.unique_conflict_path(path);
                     tokio::fs::rename(&local, abs_path(&self.config.sync_root, &conflict)).await?;
                     report.conflicts += 1;
                 }
-                self.download_to(api, c.version_id, path, Some(&remote_sha))
-                    .await?;
+                let root = &self.config.sync_root;
+                tokio::fs::rename(abs_path(root, &tmp_name), &local).await?;
+                let meta = tokio::fs::metadata(&local).await?;
+                let r = FileRow {
+                    path: path.into(),
+                    sha256: remote_sha.to_ascii_lowercase(),
+                    size: meta.len(),
+                    mtime_ns: scan::mtime_ns(&meta),
+                    version_id: Some(c.version_id),
+                    synced_sha256: Some(remote_sha.to_ascii_lowercase()),
+                };
+                self.with_index(|i| i.upsert(&r))?;
                 report.downloaded += 1;
             }
         }
@@ -602,16 +679,43 @@ impl Engine {
     }
 
     /// Downloads a version into `path` and records it as synced.
+    ///
+    /// `stored` is false for versions the server never had (`direct_only` folders): those come
+    /// from another device or wait. Stored versions come from a device on the same network when
+    /// one is around (saves cloud bandwidth), else from the cloud.
     async fn download_to(
         &self,
         api: &ApiClient,
         version_id: i64,
         path: &str,
         sha: Option<&str>,
+        stored: bool,
     ) -> Result<(), EngineError> {
-        let link = api.download_url(version_id).await?;
         let dest = abs_path(&self.config.sync_root, path);
-        let got = api.download(&link.url, &dest, sha).await?;
+        let node = lock(&self.direct).clone();
+        let mut got = None;
+        if !stored || node.as_ref().is_some_and(|n| n.has_nearby_peer()) {
+            match self
+                .fetch_direct(api, node.as_deref(), version_id, &dest)
+                .await
+            {
+                Ok(sha) => got = Some(sha),
+                Err(e) if !stored => return Err(e),
+                Err(_) => {} // fall back to the cloud
+            }
+        }
+        let got = match got {
+            Some(g) => g,
+            None => match api.download_url(version_id).await {
+                Ok(link) => api.download(&link.url, &dest, sha).await?,
+                // The server has no copy after all (folder became Direct only).
+                Err(ApiError::NotStored) => {
+                    self.fetch_direct(api, node.as_deref(), version_id, &dest)
+                        .await?
+                }
+                Err(e) => return Err(e.into()),
+            },
+        };
         let meta = tokio::fs::metadata(&dest).await?;
         let r = FileRow {
             path: path.into(),
@@ -623,6 +727,76 @@ impl Engine {
         };
         self.with_index(|i| i.upsert(&r))?;
         Ok(())
+    }
+
+    /// Fetches one version from another device: ticket from the server, then QUIC.
+    async fn fetch_direct(
+        &self,
+        api: &ApiClient,
+        node: Option<&DirectNode>,
+        version_id: i64,
+        dest: &Path,
+    ) -> Result<String, EngineError> {
+        let node = node.ok_or_else(|| EngineError::Waiting("direct sync isn't running".into()))?;
+        let ticket = match api.direct_ticket(version_id).await {
+            Ok(t) => t,
+            Err(e @ (ApiError::Revoked { .. } | ApiError::Unauthorized)) => return Err(e.into()),
+            Err(e) => return Err(EngineError::Waiting(e.to_string())),
+        };
+        if ticket.peers.is_empty() {
+            return Err(EngineError::Waiting(
+                "no device that has it is online".into(),
+            ));
+        }
+        let got = node.fetch(&ticket, dest).await.map_err(|e| match e {
+            DirectError::NoPeer(why) => EngineError::Waiting(why),
+            other => EngineError::Waiting(other.to_string()),
+        })?;
+        // Logging is best effort: the file is already here.
+        let _ = api
+            .direct_done(version_id, &got.from_device_id, got.size)
+            .await;
+        Ok(got.sha256)
+    }
+
+    /// Retries changes that were waiting for another device.
+    async fn retry_waiting(
+        &self,
+        api: &ApiClient,
+        folders: &[Folder],
+        report: &mut SyncReport,
+    ) -> Result<(), EngineError> {
+        for (path, json) in self.with_index(|i| i.pending_all())? {
+            let Ok(change) = serde_json::from_str::<Change>(&json) else {
+                self.with_index(|i| i.pending_remove(&path))?;
+                continue;
+            };
+            if !folders.iter().any(|f| f.is_synced() && f.contains(&path)) {
+                self.with_index(|i| i.pending_remove(&path))?;
+                continue;
+            }
+            match self.apply_change(api, &change, &path, report).await {
+                Ok(()) => self.with_index(|i| i.pending_remove(&path))?,
+                Err(EngineError::Waiting(_)) => report.waiting += 1,
+                Err(e) => Self::soft(report, &format!("pull {path}"), e)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Tells the server where this device listens (with every heartbeat). Best effort: an
+    /// older server without direct sync just answers 404.
+    async fn direct_hello(&self, api: &ApiClient) {
+        let Some(node) = lock(&self.direct).clone() else {
+            return;
+        };
+        let addrs: Vec<String> = direct::local_addresses()
+            .iter()
+            .map(|ip| ip.to_string())
+            .collect();
+        if let Ok(key) = api.direct_hello(node.port(), &addrs).await {
+            node.set_server_key(&key);
+        }
     }
 
     // ---- push ----
@@ -698,7 +872,7 @@ impl Engine {
                     Err(ApiError::Conflict { current_version_id }) => {
                         self.with_index(|i| i.remove(path))?;
                         if let Some(v) = current_version_id {
-                            match self.download_to(api, v, path, None).await {
+                            match self.download_to(api, v, path, None, true).await {
                                 Ok(()) => report.downloaded += 1,
                                 Err(e) => Self::soft(report, &format!("restore {path}"), e)?,
                             }
@@ -741,7 +915,7 @@ impl Engine {
                 self.record_synced(&renamed, version_id)?;
                 report.uploaded += 1;
                 if let Some(v) = current_version_id {
-                    self.download_to(api, v, &file.path, None).await?;
+                    self.download_to(api, v, &file.path, None, true).await?;
                     report.downloaded += 1;
                 }
                 Ok(())

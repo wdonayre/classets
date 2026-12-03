@@ -57,7 +57,8 @@ impl Index {
                  version_id INTEGER,
                  synced_sha256 TEXT
              );
-             CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS pending_direct (path TEXT PRIMARY KEY, change TEXT NOT NULL);",
         )?;
         Ok(Self { conn })
     }
@@ -135,10 +136,48 @@ impl Index {
         Ok(())
     }
 
-    /// Deletes every file row and state value (after a revoke).
+    /// Deletes every file row, state value and waiting download (after a revoke).
     pub fn clear(&self) -> rusqlite::Result<()> {
         self.conn
-            .execute_batch("DELETE FROM files; DELETE FROM state;")
+            .execute_batch("DELETE FROM files; DELETE FROM state; DELETE FROM pending_direct;")
+    }
+
+    /// The path of a synced file with these bytes (what a peer may ask for).
+    pub fn find_synced(&self, sha256: &str, size: u64) -> rusqlite::Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT path FROM files WHERE synced_sha256 = ?1 AND sha256 = ?1 AND size = ?2 LIMIT 1",
+                params![sha256.to_ascii_lowercase(), size as i64],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// Remembers a change that can only come from another device (none was reachable).
+    /// `change` is the `/changes` entry as JSON; a newer one for the same path replaces it.
+    pub fn pending_put(&self, path: &str, change: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO pending_direct (path, change) VALUES (?1, ?2)
+             ON CONFLICT(path) DO UPDATE SET change = excluded.change",
+            [path, change],
+        )?;
+        Ok(())
+    }
+
+    /// Every waiting change as `(path, change JSON)`.
+    pub fn pending_all(&self) -> rusqlite::Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, change FROM pending_direct ORDER BY path")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
+    }
+
+    /// Forgets a waiting change.
+    pub fn pending_remove(&self, path: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM pending_direct WHERE path = ?1", [path])?;
+        Ok(())
     }
 }
 

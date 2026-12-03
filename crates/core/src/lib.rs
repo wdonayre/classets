@@ -3,11 +3,12 @@
 //! Modules: [`crypto`] (device key, request signing), [`secrets`] (where keys and tokens
 //! live), [`api`] (signed client for `docs/api.md`), [`index`] (SQLite), [`scan`] (walk +
 //! hash), [`engine`] (pairing, sync passes, watch loop), [`rules`] (skip patterns).
-//! Planned: `direct` (QUIC device-to-device).
+//! [`direct`] moves files device to device over QUIC (`docs/direct-sync.md`).
 //! The engine never holds R2 keys; it only ever receives one-file presigned URLs.
 
 pub mod api;
 pub mod crypto;
+pub mod direct;
 pub mod engine;
 pub mod index;
 pub mod rules;

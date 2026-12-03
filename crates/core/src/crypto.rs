@@ -55,6 +55,11 @@ impl DeviceKey {
         B64.encode(self.signing.to_bytes())
     }
 
+    /// The raw 32-byte secret seed (direct sync builds its TLS key from it).
+    pub(crate) fn seed(&self) -> [u8; 32] {
+        self.signing.to_bytes()
+    }
+
     /// Base64 of the 32-byte public key, sent to `/pair/start`.
     pub fn public_key_b64(&self) -> String {
         B64.encode(self.signing.verifying_key().to_bytes())

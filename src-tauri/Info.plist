@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Merged into the app's Info.plist by Tauri. Direct sync finds your other devices on the local
+     network (mDNS service _classets._udp); macOS asks once before allowing it. -->
+<plist version="1.0">
+<dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Classets finds your other devices on this network so files can go straight between them.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_classets._udp</string>
+	</array>
+</dict>
+</plist>

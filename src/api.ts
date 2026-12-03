@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 
-export interface SyncReport { uploaded: number; downloaded: number; deleted: number; conflicts: number; errors: string[] }
+export interface SyncReport { uploaded: number; downloaded: number; deleted: number; conflicts: number; waiting?: number; errors: string[] }
 export interface EngineStatus { paired: boolean; device_id: string | null; last_sync: string | null; last_report: SyncReport | null; last_error: string | null }
 export interface Me { device: { id: string; name: string; status: string; kind: string }; user: { id: number; name: string; email: string }; workspace: { id: number; name: string }; role: string }
 export interface UiState {

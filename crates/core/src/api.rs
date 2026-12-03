@@ -33,6 +33,9 @@ pub enum ApiError {
     /// `403 {"error":"quota_full"}`: the workspace's built-in storage is full; uploads wait.
     #[error("storage full")]
     StorageFull,
+    /// `409 {"error":"not_stored"}`: that version lives on devices only; fetch it directly.
+    #[error("on devices only")]
+    NotStored,
     /// `422 {"error":"mismatch"}`: stored object size/hash differ; upload again.
     #[error("uploaded object does not match size/hash")]
     Mismatch,
@@ -205,6 +208,13 @@ pub struct Change {
     pub size: Option<u64>,
     #[serde(default)]
     pub modified_at: Option<String>,
+    /// False when the server has no copy (a `direct_only` folder): fetch it from a device.
+    #[serde(default = "yes")]
+    pub stored: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// A page of `GET /changes`.
@@ -263,6 +273,34 @@ pub struct DownloadLink {
     pub url: String,
     #[serde(default)]
     pub expires_in: u64,
+}
+
+/// `200` of `POST /direct/ticket`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DirectTicket {
+    /// base64 JSON claims, signed by the web app ([`crate::direct::Claims`]).
+    pub ticket: String,
+    pub sig: String,
+    pub server_key: String,
+    #[serde(default)]
+    pub peers: Vec<DirectPeer>,
+}
+
+/// A device that may have the file.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DirectPeer {
+    pub device_id: String,
+    #[serde(default)]
+    pub name: String,
+    pub public_key: String,
+    pub port: u16,
+    #[serde(default)]
+    pub addresses: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct HelloResponse {
+    server_key: String,
 }
 
 /// Body of `POST /heartbeat`.
@@ -572,6 +610,51 @@ impl ApiClient {
         Ok(())
     }
 
+    /// `POST /direct/hello`: this device listens at `port` on `addresses`. Returns the server's
+    /// ticket key (base64).
+    pub async fn direct_hello(&self, port: u16, addresses: &[String]) -> Result<String, ApiError> {
+        let r: HelloResponse = self
+            .call(
+                Method::POST,
+                "direct/hello",
+                &[],
+                Some(serde_json::json!({ "port": port, "addresses": addresses })),
+            )
+            .await?;
+        Ok(r.server_key)
+    }
+
+    /// `POST /direct/ticket`: permission to fetch one version from another device.
+    pub async fn direct_ticket(&self, version_id: i64) -> Result<DirectTicket, ApiError> {
+        self.call(
+            Method::POST,
+            "direct/ticket",
+            &[],
+            Some(serde_json::json!({ "version_id": version_id })),
+        )
+        .await
+    }
+
+    /// `POST /direct/done`: log a direct move.
+    pub async fn direct_done(
+        &self,
+        version_id: i64,
+        from_device_id: &str,
+        bytes: u64,
+    ) -> Result<(), ApiError> {
+        let _: serde_json::Value = self
+            .call(
+                Method::POST,
+                "direct/done",
+                &[],
+                Some(serde_json::json!({
+                    "version_id": version_id, "from_device_id": from_device_id, "bytes": bytes
+                })),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// `GET /browse?path=` (empty path = root).
     pub async fn browse(&self, path: &str) -> Result<Browse, ApiError> {
         self.call(Method::GET, "browse", &[("path", path.to_string())], None)
@@ -757,6 +840,7 @@ fn map_error(status: StatusCode, bytes: &[u8]) -> ApiError {
         401 => ApiError::Unauthorized,
         403 if error == "quota_full" => ApiError::StorageFull,
         403 => ApiError::Forbidden,
+        409 if error == "not_stored" => ApiError::NotStored,
         409 => ApiError::Conflict {
             current_version_id: body.and_then(|b| b.current_version_id),
         },

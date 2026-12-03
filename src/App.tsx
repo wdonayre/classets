@@ -301,7 +301,7 @@ function Desktop({ s, refresh }: { s: UiState; refresh: () => void }) {
                             <span className={`dot big ${s.paused ? 'warn' : s.status?.last_error ? 'err' : 'ok'}`} />
                             <div style={{ flex: 1 }}>
                                 <h1>{state}</h1>
-                                <div className="sup">Last sync {ago(s.status?.last_sync)} · {report ? `${report.uploaded} up, ${report.downloaded} down` : 'no passes yet'}</div>
+                                <div className="sup">Last sync {ago(s.status?.last_sync)} · {report ? `${report.uploaded} up, ${report.downloaded} down${report.waiting ? ` · ${report.waiting} waiting for another device` : ''}` : 'no passes yet'}</div>
                             </div>
                             <button type="button" className="btn" disabled={busy} onClick={async () => { setBusy(true); await api.syncNow().catch(() => undefined); setBusy(false); refresh(); }}>
                                 {busy ? 'Syncing…' : 'Sync now'}

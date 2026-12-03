@@ -54,7 +54,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhCRDQwMkZBNUVERURFOQpSV1RwN2UybEwwQzlDQkw0UU9GL0RXeWhoVGt5YkRmTzJLWXVUNkdBSTl0Y1FHZksyUFBHdGMzWQo=",
       "endpoints": [
         "https://github.com/wdonayre/classets/releases/latest/download/latest.json"
       ],

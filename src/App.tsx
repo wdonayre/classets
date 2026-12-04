@@ -31,6 +31,15 @@ function Setup({ s, onDone }: { s: UiState; onDone: () => void }) {
     const [root, setRoot] = useState(s.sync_root ?? s.default_sync_root);
     const [error, setError] = useState('');
     const [busy, setBusy] = useState(false);
+    const [items, setItems] = useState(0);
+
+    // Say up front when the chosen folder already has files: they will sync too.
+    useEffect(() => {
+        if (s.mobile || !root.trim()) return setItems(0);
+        let live = true;
+        api.folderInfo(root).then((i) => live && setItems(i.items)).catch(() => live && setItems(0));
+        return () => { live = false; };
+    }, [root, s.mobile]);
 
     return (
         <div className="center">
@@ -60,10 +69,23 @@ function Setup({ s, onDone }: { s: UiState; onDone: () => void }) {
                     <label className="lbl" htmlFor="server">Classets server<input id="server" className="inp mono" value={server} onChange={(e) => setServer(e.target.value)} autoCapitalize="off" autoCorrect="off" spellCheck={false} /></label>
                     <label className="lbl" htmlFor="name">Name of this {s.mobile ? 'phone' : 'device'}<input id="name" className="inp" value={name} onChange={(e) => setName(e.target.value)} autoCorrect="off" spellCheck={false} /></label>
                     {!s.mobile && (
-                        <label className="lbl" htmlFor="root">
-                            Sync folder on this computer
-                            <input id="root" className="inp mono" value={root} onChange={(e) => setRoot(e.target.value)} autoCapitalize="off" autoCorrect="off" spellCheck={false} />
-                        </label>
+                        <div className="stack" style={{ gap: 6 }}>
+                            <label className="lbl" htmlFor="root">
+                                Sync folder on this computer
+                                <span className="row" style={{ gap: 8 }}>
+                                    <input id="root" className="inp mono" style={{ flex: 1, minWidth: 0 }} value={root} onChange={(e) => setRoot(e.target.value)} autoCapitalize="off" autoCorrect="off" spellCheck={false} />
+                                    <button type="button" className="btn" style={{ height: 38 }} onClick={async () => {
+                                        const picked = await api.chooseFolder(root).catch(() => null);
+                                        if (picked) setRoot(picked);
+                                    }}>Choose…</button>
+                                </span>
+                            </label>
+                            <p className="sup" style={{ margin: 0 }}>
+                                {items > 0
+                                    ? `This folder already has ${items} ${items === 1 ? 'item' : 'items'}. They will sync to Classets too.`
+                                    : 'Any folder works, on any drive. It is made if it isn’t there yet.'}
+                            </p>
+                        </div>
                     )}
                     {error && <p className="err">{error}</p>}
                     <button className="btn btn-p btn-lg" type="submit" disabled={busy || !server || !name}>Continue</button>
@@ -169,6 +191,50 @@ function SignOutButton({ label, onDone }: { label: string; onDone: () => void })
         >
             {armed ? 'Tap again to sign out. You will need to pair again.' : label}
         </button>
+    );
+}
+
+/** Shows the sync folder and moves it (with its files) to a folder the person picks. */
+function SyncFolderRow({ current, onMoved }: { current: string; onMoved: () => void }) {
+    const [target, setTarget] = useState<string | null>(null);
+    const [busy, setBusy] = useState(false);
+    const [msg, setMsg] = useState('');
+    return (
+        <div className="list-row" style={{ flexWrap: 'wrap', alignItems: 'flex-start' }}>
+            <span className="sub" style={{ width: 140 }}>Sync folder</span>
+            <span style={{ flex: 1, minWidth: 0 }}>
+                <span className="mono" style={{ wordBreak: 'break-all' }}>{current}</span>
+                {target && (
+                    <span className="block stack" style={{ gap: 8, marginTop: 8 }}>
+                        <span className="sup">Move your synced files to <span className="mono" style={{ wordBreak: 'break-all' }}>{target}</span>? Syncing pauses while they move. Nothing is uploaded or downloaded again.</span>
+                        <span className="row" style={{ gap: 8 }}>
+                            <button type="button" className="btn btn-p" disabled={busy} onClick={async () => {
+                                setBusy(true);
+                                setMsg('');
+                                try {
+                                    await api.moveSyncRoot(target);
+                                    setTarget(null);
+                                    onMoved();
+                                } catch (e) {
+                                    setMsg(String(e));
+                                } finally {
+                                    setBusy(false);
+                                }
+                            }}>{busy ? 'Moving…' : 'Move files'}</button>
+                            <button type="button" className="btn" disabled={busy} onClick={() => { setTarget(null); setMsg(''); }}>Cancel</button>
+                        </span>
+                    </span>
+                )}
+                {msg && <span className="err block" style={{ marginTop: 6 }}>{msg}</span>}
+            </span>
+            {!target && (
+                <button type="button" className="btn" onClick={async () => {
+                    setMsg('');
+                    const picked = await api.chooseFolder(current).catch(() => null);
+                    if (picked && picked !== current) setTarget(picked);
+                }}>Change…</button>
+            )}
+        </div>
     );
 }
 
@@ -348,7 +414,7 @@ function Desktop({ s, refresh }: { s: UiState; refresh: () => void }) {
                         <div className="card list">
                             <div className="list-row"><span className="sub" style={{ width: 140 }}>Server</span><span className="mono">{s.server_url}</span></div>
                             <div className="list-row"><span className="sub" style={{ width: 140 }}>Device name</span><span>{s.device_name}</span></div>
-                            <div className="list-row"><span className="sub" style={{ width: 140 }}>Sync folder</span><span className="mono">{s.sync_root}</span></div>
+                            <SyncFolderRow current={s.sync_root ?? ''} onMoved={refresh} />
                             <div className="list-row"><span className="sub" style={{ width: 140 }}>Device ID</span><span className="mono">{s.status?.device_id}</span></div>
                         </div>
                         <UpdateBanner prefs={prefs} />

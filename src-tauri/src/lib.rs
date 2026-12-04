@@ -21,6 +21,8 @@ const MAX_LOG: usize = 50;
 struct AppState {
     engine: Mutex<Option<Arc<Engine>>>,
     stop: Mutex<Option<oneshot::Sender<()>>>,
+    /// True from the moment the sync loop starts until it has fully ended.
+    running: AtomicBool,
     paused: AtomicBool,
     /// True while a saved device is being reopened (the OS keychain may be asking first).
     starting: AtomicBool,
@@ -130,6 +132,7 @@ async fn start_loop(app: &AppHandle, engine: Arc<Engine>) {
         let shutdown = async move {
             let _ = rx.await;
         };
+        app.state::<AppState>().running.store(true, Ordering::SeqCst);
         let result = engine
             .run_loop(shutdown, move |r| {
                 let _ = rtx.send(r.clone());
@@ -137,6 +140,7 @@ async fn start_loop(app: &AppHandle, engine: Arc<Engine>) {
             .await;
         let state = app.state::<AppState>();
         *state.stop.lock().await = None;
+        state.running.store(false, Ordering::SeqCst);
         if let Err(e) = result {
             let text = match &e {
                 EngineError::Revoked { wipe: true } => "This device was revoked. Its synced files were removed.".to_string(),
@@ -152,6 +156,18 @@ async fn stop_loop(state: &AppState) {
     if let Some(tx) = state.stop.lock().await.take() {
         let _ = tx.send(());
     }
+}
+
+/// Stops the sync loop and waits (up to 30 s) until it has really ended.
+async fn stop_loop_and_wait(state: &AppState) -> Result<(), String> {
+    stop_loop(state).await;
+    for _ in 0..600 {
+        if !state.running.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Err("Syncing didn't stop in time. Try again in a moment.".into())
 }
 
 async fn engine(state: &AppState) -> Result<Arc<Engine>, String> {
@@ -190,18 +206,85 @@ async fn app_state(state: State<'_, AppState>, app: AppHandle) -> Result<UiState
 }
 
 #[tauri::command]
-async fn configure(state: State<'_, AppState>, server_url: String, device_name: String, sync_root: String) -> Result<(), String> {
+async fn configure(state: State<'_, AppState>, app: AppHandle, server_url: String, device_name: String, sync_root: String) -> Result<(), String> {
     let server_url = server_url.trim().trim_end_matches('/').to_string();
     if !(server_url.starts_with("https://") || server_url.starts_with("http://")) {
         return Err("The server address must start with https://".into());
     }
     let root = PathBuf::from(sync_root.trim());
+    if !is_mobile() {
+        classets_core::relocate::check_root(&root, app.path().home_dir().ok().as_deref(), &data_dir(&state))?;
+    }
     std::fs::create_dir_all(&root).map_err(|e| format!("Can't use that folder: {e}"))?;
     let config = EngineConfig { server_url, sync_root: root, data_dir: data_dir(&state), device_name: device_name.trim().to_string() };
     config.save().map_err(err)?;
     stop_loop(&state).await;
     *state.engine.lock().await = Some(Arc::new(make_engine(config).map_err(err)?));
     Ok(())
+}
+
+/// Opens the system folder picker. `None` when the person cancels.
+#[cfg(desktop)]
+#[tauri::command]
+async fn choose_folder(app: AppHandle, start: Option<String>) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = oneshot::channel();
+    let mut dialog = app.dialog().file().set_title("Choose the Classets folder");
+    if let Some(dir) = start.map(PathBuf::from) {
+        // Open in the folder that holds the current choice, so it shows among its neighbours.
+        if let Some(at) = dir.parent().filter(|p| p.is_dir()) {
+            dialog = dialog.set_directory(at);
+        }
+    }
+    dialog.pick_folder(move |p| {
+        let _ = tx.send(p);
+    });
+    let picked = rx.await.map_err(err)?;
+    Ok(picked.and_then(|p| p.into_path().ok()).map(|p| p.display().to_string()))
+}
+
+/// Whether a folder exists and how many (non-hidden) items it already has.
+#[tauri::command]
+fn folder_info(path: String) -> Result<classets_core::relocate::FolderInfo, String> {
+    classets_core::relocate::folder_info(std::path::Path::new(path.trim())).map_err(err)
+}
+
+/// Moves the synced files to a new folder and keeps syncing from there.
+#[cfg(desktop)]
+#[tauri::command]
+async fn move_sync_root(state: State<'_, AppState>, app: AppHandle, sync_root: String) -> Result<(), String> {
+    use classets_core::relocate;
+    let old_engine = engine(&state).await?;
+    let old = old_engine.config().sync_root.clone();
+    let new = PathBuf::from(sync_root.trim());
+    relocate::check_root(&new, app.path().home_dir().ok().as_deref(), &data_dir(&state))?;
+    relocate::check_move(&old, &new)?;
+
+    stop_loop_and_wait(&state).await?;
+    let moved = {
+        let _hold = old_engine.hold().await;
+        let (from, to) = (old.clone(), new.clone());
+        tauri::async_runtime::spawn_blocking(move || relocate::move_root(&from, &to)).await.map_err(err)?
+    };
+    let result = match moved {
+        Ok(()) => {
+            let mut config = old_engine.config().clone();
+            config.sync_root = new.clone();
+            config.save().map_err(err)?;
+            let eng = Arc::new(make_engine(config).map_err(err)?);
+            *state.engine.lock().await = Some(eng);
+            push_log(&state, format!("Sync folder moved to {}", new.display()), true).await;
+            Ok(())
+        }
+        Err(e) => Err(format!("Couldn't move the files: {e}. Nothing was changed.")),
+    };
+    // Keep syncing either way (from the new place, or the old one if the move failed).
+    if let Ok(eng) = engine(&state).await {
+        if eng.is_paired() {
+            start_loop(&app, eng).await;
+        }
+    }
+    result
 }
 
 #[tauri::command]
@@ -526,6 +609,11 @@ pub fn run() {
             lookup_pairing,
             decide_pairing,
             sign_out,
+            folder_info,
+            #[cfg(desktop)]
+            choose_folder,
+            #[cfg(desktop)]
+            move_sync_root,
             #[cfg(desktop)]
             prefs,
             #[cfg(desktop)]

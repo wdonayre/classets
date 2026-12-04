@@ -20,7 +20,12 @@ export interface PendingPairing { user_code: string; name: string; os: string; k
 export interface UpdateInfo { state: '' | 'idle' | 'checking' | 'downloading' | 'ready' | 'none' | 'error'; version: string | null; notes: string | null; last_checked: string | null; error: string | null }
 export interface Prefs { version: string; autostart: boolean; updates_available: boolean; updates_note: string | null; update: UpdateInfo }
 
+export interface FolderInfo { exists: boolean; items: number }
+
 export const api = {
+    chooseFolder: (start: string | null) => invoke<string | null>('choose_folder', { start }),
+    folderInfo: (path: string) => invoke<FolderInfo>('folder_info', { path }),
+    moveSyncRoot: (syncRoot: string) => invoke<void>('move_sync_root', { syncRoot }),
     prefs: () => invoke<Prefs>('prefs'),
     setAutostart: (on: boolean) => invoke<void>('set_autostart', { on }),
     checkUpdate: () => invoke<Prefs>('check_update'),

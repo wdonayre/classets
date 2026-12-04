@@ -36,3 +36,4 @@ classets-core = { path = "../crates/core", features = ["keyring"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-updater = "2"
+tauri-plugin-dialog = "2"

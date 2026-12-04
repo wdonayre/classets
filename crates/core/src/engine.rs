@@ -310,6 +310,12 @@ impl Engine {
 
     // ---- sync ----
 
+    /// Waits for a running pass to end, then keeps new passes from starting until the guard
+    /// is dropped (used while the sync folder moves).
+    pub async fn hold(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.pass_lock.lock().await
+    }
+
     /// One full pass: pull remote changes, then push local changes.
     pub async fn sync_once(&self) -> Result<SyncReport, EngineError> {
         let _pass = self.pass_lock.lock().await;

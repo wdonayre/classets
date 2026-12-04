@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import { api, ago, bytes, type Browse, type Folder, type PendingPairing, type Prefs, type UiState } from './api';
+import { api, ago, bytes, type ActivityItem, type Browse, type Folder, type LocalFolder, type PendingPairing, type Prefs, type SyncProgress, type UiState } from './api';
 import './App.css';
 
 function Mark({ size = 28 }: { size?: number }) {
@@ -247,6 +247,355 @@ function friendlyError(e: string): string {
 
 // ---- Desktop ----------------------------------------------------------------------------------
 
+type IconName = 'sync' | 'pause' | 'play' | 'check' | 'alert' | 'up' | 'down' | 'trash' | 'conflict' | 'link' | 'unlink' | 'folder' | 'plus';
+
+/** Lucide-style line icons (24px grid). */
+function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
+    const paths: Record<IconName, ReactNode> = {
+        sync: <><path d="M21 12a9 9 0 0 0-15.5-6.2L3 8" /><path d="M3 3v5h5" /><path d="M3 12a9 9 0 0 0 15.5 6.2L21 16" /><path d="M21 21v-5h-5" /></>,
+        pause: <><rect x="6" y="4" width="4" height="16" rx="1" /><rect x="14" y="4" width="4" height="16" rx="1" /></>,
+        play: <path d="M7 4.5v15a.5.5 0 0 0 .76.43l12-7.5a.5.5 0 0 0 0-.86l-12-7.5A.5.5 0 0 0 7 4.5z" />,
+        check: <path d="M20 6 9 17l-5-5" />,
+        alert: <><path d="M12 9v4" /><path d="M12 17h.01" /><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" /></>,
+        up: <><path d="M12 19V5" /><path d="m5 12 7-7 7 7" /></>,
+        down: <><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></>,
+        trash: <><path d="M3 6h18" /><path d="M8 6V4h8v2" /><path d="M19 6l-1 14H6L5 6" /></>,
+        conflict: <><path d="M16 3h5v5" /><path d="M8 3H3v5" /><path d="M12 22v-8.3a4 4 0 0 0-1.2-2.9L3 3" /><path d="m15 9 6-6" /></>,
+        link: <><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7" /><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7" /></>,
+        unlink: <><path d="m18.8 13.4 1.7-1.7a5 5 0 0 0-7-7l-1.7 1.7" /><path d="m5.2 10.6-1.7 1.7a5 5 0 0 0 7 7l1.7-1.7" /><path d="M8 2v3" /><path d="M2 8h3" /><path d="M16 22v-3" /><path d="M22 16h-3" /></>,
+        folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />,
+        plus: <><path d="M12 5v14" /><path d="M5 12h14" /></>,
+    };
+    return (
+        <svg className="icon" width={size} height={size} viewBox="0 0 24 24" fill={name === 'play' ? 'currentColor' : 'none'} stroke="currentColor"
+            strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name]}</svg>
+    );
+}
+
+type SyncState = 'syncing' | 'paused' | 'error' | 'ok' | 'off';
+
+function syncState(s: UiState): SyncState {
+    if (s.paused) return 'paused';
+    if (s.status?.progress.active) return 'syncing';
+    if (s.status?.last_error) return 'error';
+    return s.syncing ? 'ok' : 'off';
+}
+
+function phaseText(p: SyncProgress): string {
+    if (p.files_total === 0) return 'Checking for changes…';
+    const verb = p.phase === 'uploading' ? 'Uploading' : p.phase === 'downloading' ? 'Downloading' : 'Syncing';
+    return `${verb} ${Math.min(p.files_done + 1, p.files_total)} of ${p.files_total} ${p.files_total === 1 ? 'file' : 'files'}`;
+}
+
+/** The bar across the top: what sync is doing, with Sync now and Pause / Resume. */
+function StatusBar({ s, refresh }: { s: UiState; refresh: () => void }) {
+    const [busy, setBusy] = useState(false);
+    const st = syncState(s);
+    const p = s.status?.progress;
+    const title = { syncing: 'Syncing', paused: 'Paused', error: 'Needs attention', ok: 'Up to date', off: 'Not syncing' }[st];
+    const line = st === 'syncing' && p ? phaseText(p)
+        : st === 'paused' ? 'Nothing uploads or downloads until you resume.'
+        : st === 'error' ? friendlyError(s.status?.last_error ?? '')
+        : `Last synced ${ago(s.status?.last_sync)}`;
+    const icon: IconName = st === 'paused' ? 'pause' : st === 'error' ? 'alert' : st === 'syncing' ? 'sync' : 'check';
+    return (
+        <div className="topbar" data-state={st}>
+            {/* key restarts the pop-in each time the state changes */}
+            <span key={st} className="state-icon" aria-hidden="true"><Icon name={icon} size={20} /></span>
+            <div className="topbar-text" role="status">
+                <div className="topbar-title">{title}</div>
+                <div className="sup ellipsis">{line}</div>
+            </div>
+            <button type="button" className="btn" disabled={busy || s.paused || st === 'syncing'}
+                onClick={async () => { setBusy(true); await api.syncNow().catch(() => undefined); setBusy(false); refresh(); }}>
+                <span className={st === 'syncing' || busy ? 'spin' : ''}><Icon name="sync" /></span>
+                {st === 'syncing' || busy ? 'Syncing…' : 'Sync now'}
+            </button>
+            <button type="button" className={`btn ${s.paused ? 'btn-p' : ''}`} aria-pressed={s.paused}
+                onClick={async () => { await api.setPaused(!s.paused); refresh(); }}>
+                <Icon name={s.paused ? 'play' : 'pause'} />
+                {s.paused ? 'Resume' : 'Pause'}
+            </button>
+        </div>
+    );
+}
+
+function ProgressCard({ p }: { p: SyncProgress }) {
+    if (!p.active || p.files_total === 0) return null;
+    const max = p.bytes_total > 0 ? p.bytes_total : p.files_total;
+    const value = p.bytes_total > 0 ? Math.min(p.bytes_done, p.bytes_total) : p.files_done;
+    const name = p.current?.split('/').pop();
+    return (
+        <div className="card pad stack" style={{ gap: 8 }}>
+            <div className="row" style={{ justifyContent: 'space-between' }}>
+                <span className="h3" id="sync-progress-label">{phaseText(p)}</span>
+                <span className="sup">{p.bytes_total > 0 ? `${bytes(value)} of ${bytes(p.bytes_total)}` : `${p.files_done} done`}</span>
+            </div>
+            <progress className="bar" max={max} value={value} aria-labelledby="sync-progress-label" />
+            {name && <span className="sup ellipsis">{p.phase === 'uploading' ? 'Up' : 'Down'}: {name} <span className="mono">· {p.current}</span></span>}
+        </div>
+    );
+}
+
+function AccountCard({ s }: { s: UiState }) {
+    const kind = s.me?.workspace.kind === 'organization' ? 'Organization' : s.me?.workspace.kind === 'personal' ? 'Personal' : null;
+    return (
+        <div className="card pad row" style={{ alignItems: 'flex-start' }}>
+            <span className="avatar" aria-hidden="true">{(s.me?.workspace.name ?? '?').slice(0, 1).toUpperCase()}</span>
+            <span style={{ flex: 1, minWidth: 0 }}>
+                <span className="row" style={{ gap: 8 }}>
+                    <span className="h3 ellipsis">{s.me?.workspace.name ?? 'Your account'}</span>
+                    {kind && <span className={`badge ${kind === 'Organization' ? 'b-info' : 'b-mute'}`}>{kind}</span>}
+                </span>
+                <span className="sup block">Signed in as {s.me?.user.name}{s.me?.user.email ? ` · ${s.me.user.email}` : ''}{s.me?.role ? ` · ${s.me.role}` : ''}</span>
+                <span className="sup block">This computer: {s.device_name}</span>
+            </span>
+            <button type="button" className="btn" onClick={() => s.server_url && openUrl(`${s.server_url}/files`)}>Open web app</button>
+        </div>
+    );
+}
+
+const KIND_LABEL: Record<ActivityItem['kind'], string> = {
+    uploaded: 'Uploaded', downloaded: 'Downloaded', removed: 'Removed here', deleted: 'Deleted',
+    conflict: 'Kept both copies', linked: 'Folder linked', unlinked: 'Folder unlinked',
+};
+const KIND_ICON: Record<ActivityItem['kind'], IconName> = {
+    uploaded: 'up', downloaded: 'down', removed: 'trash', deleted: 'trash', conflict: 'conflict', linked: 'link', unlinked: 'unlink',
+};
+
+function ActivityList({ items, root }: { items: ActivityItem[] | null; root: string | null }) {
+    const [filter, setFilter] = useState<'all' | 'up' | 'down' | 'del'>('all');
+    const shown = (items ?? []).filter((a) => filter === 'all'
+        || (filter === 'up' && a.kind === 'uploaded')
+        || (filter === 'down' && a.kind === 'downloaded')
+        || (filter === 'del' && (a.kind === 'deleted' || a.kind === 'removed')));
+    return (
+        <>
+            <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                <h2>Activity</h2>
+                <div className="chips" role="group" aria-label="Show">
+                    {([['all', 'All'], ['up', 'Uploaded'], ['down', 'Downloaded'], ['del', 'Deleted']] as const).map(([k, label]) => (
+                        <button key={k} type="button" className={`chip ${filter === k ? 'on' : ''}`} aria-pressed={filter === k} onClick={() => setFilter(k)}>{label}</button>
+                    ))}
+                </div>
+            </div>
+            <div className="card list">
+                {items === null && <div className="list-row sub">Loading…</div>}
+                {items && shown.length === 0 && <div className="list-row sub">{items.length === 0 ? `Nothing yet. Files you put in ${root ?? 'the Classets folder'} sync automatically.` : 'Nothing of that kind yet.'}</div>}
+                {shown.slice(0, 100).map((a, i) => {
+                    const name = a.path.split('/').pop();
+                    const dir = a.path.includes('/') ? a.path.slice(0, a.path.lastIndexOf('/')) : '';
+                    return (
+                        <div key={`${a.at}-${a.path}-${i}`} className="list-row">
+                            <span className={`act-icon k-${a.kind}`}><Icon name={KIND_ICON[a.kind]} /></span>
+                            <span style={{ flex: 1, minWidth: 0 }}>
+                                <span className="ellipsis">{name}</span>
+                                <span className="sup ellipsis">{KIND_LABEL[a.kind]}{dir ? ` · ${dir}` : ''}</span>
+                            </span>
+                            {a.size > 0 && <span className="sup">{bytes(a.size)}</span>}
+                            <span className="sup" style={{ minWidth: 64, textAlign: 'right' }}>{ago(a.at)}</span>
+                        </div>
+                    );
+                })}
+            </div>
+        </>
+    );
+}
+
+function StatusPage({ s }: { s: UiState }) {
+    const [items, setItems] = useState<ActivityItem[] | null>(null);
+    const [here, setHere] = useState<LocalFolder[]>([]);
+    const p = s.status?.progress;
+    // Activity changes while files move: reload it with every state refresh.
+    useEffect(() => {
+        api.activity(200).then(setItems).catch(() => setItems([]));
+        api.localFolders().then(setHere).catch(() => undefined);
+    }, [s]);
+    const files = here.reduce((n, f) => n + f.files, 0);
+    const size = here.reduce((n, f) => n + f.bytes, 0);
+    const notSynced = s.status?.not_synced ?? [];
+    const offline = s.status?.offline ?? [];
+    return (
+        <>
+            {p && <ProgressCard p={p} />}
+            <AccountCard s={s} />
+            <div className="stats">
+                <div className="card pad"><div className="stat">{files.toLocaleString()}</div><div className="sup">files on this computer</div></div>
+                <div className="card pad"><div className="stat">{bytes(size)}</div><div className="sup">synced here</div></div>
+                <div className="card pad"><div className="stat">{here.length}</div><div className="sup">{here.length === 1 ? 'folder' : 'folders'}</div></div>
+            </div>
+            {offline.length > 0 && (
+                <p className="warn-line"><Icon name="alert" /> {offline.join(', ')} {offline.length === 1 ? 'is' : 'are'} on a drive that isn't connected. {offline.length === 1 ? 'It syncs' : 'They sync'} again when it is. Nothing is deleted meanwhile.</p>
+            )}
+            {notSynced.length > 0 && (
+                <>
+                    <h2>Not syncing</h2>
+                    <div className="card list">
+                        {notSynced.map((n) => (
+                            <div key={n.path} className="list-row">
+                                <span className="act-icon k-problem"><Icon name="alert" /></span>
+                                <span style={{ flex: 1, minWidth: 0 }}>
+                                    <span className="ellipsis">{n.path}</span>
+                                    <span className="sup block">{n.reason}</span>
+                                </span>
+                            </div>
+                        ))}
+                    </div>
+                </>
+            )}
+            <ActivityList items={items} root={s.sync_root} />
+            {s.log.length > 0 && (
+                <details className="card msgs">
+                    <summary>App messages ({s.log.length})</summary>
+                    <div className="list">
+                        {s.log.map((l, i) => (
+                            <div key={i} className="list-row">
+                                <span className={`dot ${l.ok ? 'ok' : 'err'}`} />
+                                <span style={{ flex: 1 }}>{l.text}</span>
+                                <span className="sup">{ago(l.at)}</span>
+                            </div>
+                        ))}
+                    </div>
+                </details>
+            )}
+        </>
+    );
+}
+
+/** Picks a folder anywhere on this computer and links it as a top-level Classets folder. */
+function AddFolder({ server, onDone }: { server: Folder[]; onDone: () => void }) {
+    const [path, setPath] = useState<string | null>(null);
+    const [name, setName] = useState('');
+    const [items, setItems] = useState(0);
+    const [busy, setBusy] = useState(false);
+    const [msg, setMsg] = useState('');
+    const existing = server.some((f) => f.path === name.trim());
+
+    const pick = async () => {
+        setMsg('');
+        const picked = await api.chooseFolder(null, 'Choose a folder to sync with Classets').catch(() => null);
+        if (!picked) return;
+        setPath(picked);
+        setName(picked.split(/[\\/]/).filter(Boolean).pop() ?? '');
+        api.folderInfo(picked).then((i) => setItems(i.items)).catch(() => setItems(0));
+    };
+
+    if (!path) {
+        return <button type="button" className="btn btn-p" onClick={pick}><Icon name="plus" />Add a folder…</button>;
+    }
+    return (
+        <form className="card pad stack" onSubmit={async (e) => {
+            e.preventDefault();
+            setBusy(true); setMsg('');
+            try { await api.linkFolder(name, path); setPath(null); onDone(); }
+            catch (x) { setMsg(String(x)); }
+            finally { setBusy(false); }
+        }}>
+            <div>
+                <div className="h3">Sync this folder</div>
+                <div className="mono sup" style={{ wordBreak: 'break-all' }}>{path}</div>
+            </div>
+            <label className="lbl" htmlFor="link-name">Name in Classets
+                <input id="link-name" className="inp" value={name} onChange={(e) => setName(e.target.value)} autoCorrect="off" spellCheck={false} />
+            </label>
+            <p className="sup">
+                {existing
+                    ? `Joins your existing “${name.trim()}” folder: its files download here${items > 0 ? `, and the ${items} ${items === 1 ? 'item' : 'items'} already here upload to it` : ''}. When both have a file with the same name, both copies are kept.`
+                    : `Becomes a new top-level folder in Classets${items > 0 ? ` and its ${items} ${items === 1 ? 'item' : 'items'} upload` : ''}. Files stay where they are on this computer.`}
+            </p>
+            {msg && <p className="err">{msg}</p>}
+            <div className="row" style={{ gap: 8 }}>
+                <button type="submit" className="btn btn-p" disabled={busy || !name.trim()}>{busy ? 'Linking…' : 'Sync this folder'}</button>
+                <button type="button" className="btn" disabled={busy} onClick={pick}>Pick another…</button>
+                <button type="button" className="btn" disabled={busy} onClick={() => { setPath(null); setMsg(''); }}>Cancel</button>
+            </div>
+        </form>
+    );
+}
+
+function FoldersPage({ s, refresh }: { s: UiState; refresh: () => void }) {
+    const [server, setServer] = useState<Folder[] | null>(null);
+    const [here, setHere] = useState<LocalFolder[]>([]);
+    const [msg, setMsg] = useState('');
+    const [busy, setBusy] = useState('');
+    const load = useCallback(() => {
+        api.folders().then(setServer).catch((e) => { setServer([]); setMsg(String(e)); });
+        api.localFolders().then(setHere).catch(() => undefined);
+    }, []);
+    // Reload after every pass, so new folders and counts show up.
+    useEffect(load, [load, s.status?.last_sync, s.links.length, s.excluded.length]);
+    const sep = s.os === 'windows' ? '\\' : '/';
+
+    const tops = new Map<string, Folder | null>();
+    (server ?? []).filter((f) => !f.path.includes('/')).forEach((f) => tops.set(f.path, f));
+    s.links.forEach((l) => { if (!tops.has(l.folder)) tops.set(l.folder, null); }); // new, not uploaded yet
+    const nested = (server ?? []).filter((f) => f.path.includes('/')).length;
+
+    const act = async (key: string, run: () => Promise<void>) => {
+        setBusy(key); setMsg('');
+        try { await run(); refresh(); load(); } catch (e) { setMsg(String(e)); } finally { setBusy(''); }
+    };
+
+    return (
+        <>
+            <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                <div>
+                    <h1>Folders</h1>
+                    <p className="sub">Each Classets folder syncs into <span className="mono">{s.sync_root}</span>, or to any folder you link on this computer.</p>
+                </div>
+            </div>
+            <AddFolder server={server ?? []} onDone={() => { refresh(); load(); }} />
+            {msg && <p className="err">{msg}</p>}
+            <div className="card list">
+                {server === null && <div className="list-row sub">Loading…</div>}
+                {server && tops.size === 0 && <div className="list-row sub">No folders are shared with this device yet.</div>}
+                {[...tops.entries()].map(([name, f]) => {
+                    const link = s.links.find((l) => l.folder === name);
+                    const excluded = s.excluded.includes(name);
+                    const off = f && f.mode !== 'sync';
+                    const where = link ? link.path : `${s.sync_root}${sep}${name}`;
+                    const count = here.find((h) => h.folder === name);
+                    const offline = (s.status?.offline ?? []).includes(name);
+                    return (
+                        <div key={name} className="list-row" style={{ flexWrap: 'wrap', alignItems: 'flex-start' }}>
+                            <span className="act-icon"><Icon name={link ? 'link' : 'folder'} /></span>
+                            <span style={{ flex: '1 1 220px', minWidth: 0 }}>
+                                <span className="row" style={{ gap: 6 }}>
+                                    <span className="h3 ellipsis">{name}</span>
+                                    {f?.access === 'view' && <span className="badge b-mute">View only</span>}
+                                    {!f && <span className="badge b-info">New</span>}
+                                    {offline && <span className="badge b-warn">Drive not connected</span>}
+                                </span>
+                                <span className="sup block mono" style={{ wordBreak: 'break-all' }}>
+                                    {off ? "Doesn't sync to this device (set on the web)" : excluded ? 'Not on this computer' : where}
+                                </span>
+                                {!off && !excluded && <span className="sup block">{count ? `${count.files.toLocaleString()} ${count.files === 1 ? 'file' : 'files'} · ${bytes(count.bytes)}` : 'No files yet'}</span>}
+                            </span>
+                            <span className="row" style={{ gap: 6 }}>
+                                {!off && !excluded && !offline && <button type="button" className="btn" onClick={() => api.openPath(where).catch((e) => setMsg(String(e)))}>Open</button>}
+                                {link && <button type="button" className="btn" disabled={!!busy} onClick={() => act(name, () => api.unlinkFolder(name))}>{busy === name ? 'Stopping…' : 'Stop syncing here'}</button>}
+                                {excluded && <button type="button" className="btn" disabled={!!busy} onClick={() => act(name, () => api.includeFolder(name))}>{busy === name ? 'Starting…' : 'Sync here again'}</button>}
+                                {!link && !excluded && !off && (
+                                    <button type="button" className="btn" disabled={!!busy} title="Keep this folder somewhere else on this computer, such as another drive"
+                                        onClick={() => act(name, async () => {
+                                            const to = await api.chooseFolder(where, `Choose where “${name}” should live`);
+                                            if (to) await api.linkFolder(name, to);
+                                        })}>{busy === name ? 'Moving…' : 'Move…'}</button>
+                                )}
+                            </span>
+                        </div>
+                    );
+                })}
+            </div>
+            <p className="sup">
+                Stop syncing here keeps the files on this computer and in Classets; they just stop syncing.
+                Move… puts a folder anywhere else, like another drive: its files move there, nothing uploads again.
+                {nested > 0 ? ` Subfolders (${nested}) follow their top-level folder.` : ''} Sync rules for each folder are set on the web, under Devices.
+            </p>
+        </>
+    );
+}
+
 function useDesktopPrefs() {
     const [prefs, setPrefs] = useState<Prefs | null>(null);
     const load = () => api.prefs().then(setPrefs).catch(() => undefined);
@@ -333,81 +682,31 @@ function AppPrefs({ os, prefs, setPrefs, reload }: { os: string; prefs: Prefs | 
 
 function Desktop({ s, refresh }: { s: UiState; refresh: () => void }) {
     const [tab, setTab] = useState<'status' | 'folders' | 'settings'>('status');
-    const [folders, setFolders] = useState<Folder[] | null>(null);
-    const [busy, setBusy] = useState(false);
-    const report = s.status?.last_report;
     const [prefs, setPrefs, reloadPrefs] = useDesktopPrefs();
-
-    useEffect(() => {
-        if (tab === 'folders') api.folders().then(setFolders).catch(() => setFolders([]));
-    }, [tab]);
-
-    const state = s.paused ? 'Paused' : s.status?.last_error ? 'Needs attention' : s.syncing ? 'Up to date' : 'Not syncing';
+    const st = syncState(s);
 
     return (
         <div className="shell">
             <nav className="side" aria-label="App">
                 <Brand />
                 {(['status', 'folders', 'settings'] as const).map((t) => (
-                    <button key={t} type="button" className={`nav ${tab === t ? 'on' : ''}`} onClick={() => setTab(t)}>
+                    <button key={t} type="button" className={`nav ${tab === t ? 'on' : ''}`} aria-current={tab === t ? 'page' : undefined} onClick={() => setTab(t)}>
                         {t === 'status' ? 'Status' : t === 'folders' ? 'Folders' : 'Settings'}
                     </button>
                 ))}
                 <div className="card side-card">
-                    <div className="h3">{s.device_name}</div>
-                    <div className="sup">{s.me?.user.name} · {s.me?.workspace.name}</div>
-                    <button type="button" className="link" onClick={() => s.server_url && openUrl(`${s.server_url}/files`)}>Open web app</button>
+                    <div className="row" style={{ gap: 6 }}>
+                        <span className={`dot ${st === 'syncing' ? 'pulse' : st === 'paused' ? 'warn' : st === 'error' ? 'err' : 'ok'}`} />
+                        <span className="h3 ellipsis">{s.me?.workspace.name ?? s.device_name}</span>
+                    </div>
+                    <div className="sup">{s.me?.workspace.kind === 'organization' ? 'Organization' : 'Personal'} · {s.me?.user.name}</div>
                 </div>
             </nav>
             <main className="panel grow">
-                {tab === 'status' && (
-                    <>
-                        <UpdateBanner prefs={prefs} />
-                        <div className="card row hero">
-                            <span className={`dot big ${s.paused ? 'warn' : s.status?.last_error ? 'err' : 'ok'}`} />
-                            <div style={{ flex: 1 }}>
-                                <h1>{state}</h1>
-                                <div className="sup">Last sync {ago(s.status?.last_sync)} · {report ? `${report.uploaded} up, ${report.downloaded} down${report.waiting ? ` · ${report.waiting} waiting for another device` : ''}` : 'no passes yet'}</div>
-                            </div>
-                            <button type="button" className="btn" disabled={busy} onClick={async () => { setBusy(true); await api.syncNow().catch(() => undefined); setBusy(false); refresh(); }}>
-                                {busy ? 'Syncing…' : 'Sync now'}
-                            </button>
-                            <button type="button" className="btn" onClick={async () => { await api.setPaused(!s.paused); refresh(); }}>{s.paused ? 'Resume' : 'Pause'}</button>
-                        </div>
-                        {s.status?.last_error && <p className="err">{friendlyError(s.status.last_error)}</p>}
-                        <h2>Recent activity</h2>
-                        <div className="card list">
-                            {s.log.length === 0 && <div className="list-row sub">Nothing yet. Files you put in {s.sync_root} sync automatically.</div>}
-                            {s.log.map((l, i) => (
-                                <div key={i} className="list-row">
-                                    <span className={`dot ${l.ok ? 'ok' : 'err'}`} />
-                                    <span style={{ flex: 1 }}>{l.text}</span>
-                                    <span className="sup">{ago(l.at)}</span>
-                                </div>
-                            ))}
-                        </div>
-                        <p className="sup">Local folder <span className="mono">{s.sync_root}</span></p>
-                    </>
-                )}
-                {tab === 'folders' && (
-                    <>
-                        <h1>Folders on this computer</h1>
-                        <p className="sub">Only what your admin allows. Sync rules for each folder are changed on the web, under Devices.</p>
-                        <div className="card list">
-                            {folders === null && <div className="list-row sub">Loading…</div>}
-                            {folders?.length === 0 && <div className="list-row sub">No folders are shared with this device yet.</div>}
-                            {folders?.map((f) => (
-                                <div key={f.id} className="list-row">
-                                    <span style={{ flex: 1 }}>
-                                        <span className="h3">{f.path}</span>
-                                        <span className="sup block">{f.access === 'edit' ? 'Can edit' : 'View only (download only)'}</span>
-                                    </span>
-                                    <span className={`badge ${f.mode === 'sync' ? 'b-ok' : 'b-mute'}`}>{f.mode === 'sync' ? 'Syncs' : f.mode === 'on_demand' ? 'On demand' : "Doesn't sync"}</span>
-                                </div>
-                            ))}
-                        </div>
-                    </>
-                )}
+                <StatusBar s={s} refresh={refresh} />
+                <UpdateBanner prefs={prefs} />
+                {tab === 'status' && <StatusPage s={s} />}
+                {tab === 'folders' && <FoldersPage s={s} refresh={refresh} />}
                 {tab === 'settings' && (
                     <>
                         <h1>Settings</h1>
@@ -417,7 +716,6 @@ function Desktop({ s, refresh }: { s: UiState; refresh: () => void }) {
                             <SyncFolderRow current={s.sync_root ?? ''} onMoved={refresh} />
                             <div className="list-row"><span className="sub" style={{ width: 140 }}>Device ID</span><span className="mono">{s.status?.device_id}</span></div>
                         </div>
-                        <UpdateBanner prefs={prefs} />
                         <AppPrefs os={s.os} prefs={prefs} setPrefs={setPrefs} reload={reloadPrefs} />
                         <p className="sup">Closing the window keeps Classets syncing in the tray. Use the tray menu to quit.</p>
                         <SignOutButton label="Sign this device out" onDone={refresh} />
@@ -619,11 +917,13 @@ export default function App() {
         api.state().then(setS).catch(() => undefined);
     }, []);
 
+    // Poll faster while files move, so the progress bar keeps up.
+    const active = !!s?.status?.progress.active;
     useEffect(() => {
         refresh();
-        const t = setInterval(refresh, 2000);
+        const t = setInterval(refresh, active ? 700 : 2000);
         return () => clearInterval(t);
-    }, [refresh]);
+    }, [refresh, active]);
 
     if (!s) return <div className="center sub">Starting…</div>;
     if (s.starting) {

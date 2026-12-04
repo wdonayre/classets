@@ -74,12 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             data,
             name,
         } => {
-            let config = EngineConfig {
-                server_url: server,
-                sync_root: root,
-                data_dir: data,
-                device_name: name,
-            };
+            let config = EngineConfig::new(server, root, data, name);
             config.save()?;
             let engine = Engine::new(config)?;
             let start = engine.pair_start().await?;

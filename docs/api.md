@@ -58,7 +58,7 @@ timestamp more than 300 s away from server time. A revoked device gets
 ## Endpoints
 
 ### `GET /me`
-`{ "device": {"id","name","status","kind"}, "user": {...}, "workspace": {...}, "role": "owner|admin|member" }`
+`{ "device": {"id","name","status","kind"}, "user": {...}, "workspace": {"id","name","kind": "personal|organization"}, "role": "owner|admin|member" }`
 
 ### `GET /folders`
 Top-level and nested folders this device may sync, with the effective rules:
@@ -88,6 +88,11 @@ The device wants to upload a new or changed file.
   "modified_at": "2026-11-25T01:14:00Z", "base_version_id": 87 }
 ```
 `base_version_id` is the version the device last saw at that path (`null` for a new file).
+
+Missing subfolders are made on the way. A path under a top-level folder that doesn't exist yet
+(a folder made on the computer, or a linked folder) makes that folder too when the person is an
+owner or admin; others get `403 forbidden`. A file with no folder (`"loose.png"`) gets
+`422 {"error":"bad_path"}`: the desktop app shows it as not synced.
 
 - `200 {"action":"done","version_id":89}` — the server already had these bytes; nothing to upload
   (it copies them inside the bucket).

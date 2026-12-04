@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use classets_core::api::{Browse, Folder, Me, PendingPairing};
-use classets_core::{Engine, EngineConfig, EngineError, EngineStatus, PairStart, PairStatus, SyncReport};
+use classets_core::roots::Link;
+use classets_core::{ActivityItem, Engine, EngineConfig, EngineError, EngineStatus, LocalFolder, PairStart, PairStatus, SyncReport};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager, State};
@@ -50,6 +51,8 @@ struct UiState {
     server_url: Option<String>,
     device_name: Option<String>,
     sync_root: Option<String>,
+    links: Vec<Link>,
+    excluded: Vec<String>,
     default_device_name: String,
     default_sync_root: String,
     status: Option<EngineStatus>,
@@ -197,6 +200,8 @@ async fn app_state(state: State<'_, AppState>, app: AppHandle) -> Result<UiState
         server_url: eng.as_ref().map(|e| e.config().server_url.clone()).or_else(|| last_str("server_url")),
         device_name: eng.as_ref().map(|e| e.config().device_name.clone()).or_else(|| last_str("device_name")),
         sync_root: eng.as_ref().map(|e| e.config().sync_root.display().to_string()),
+        links: eng.as_ref().map(|e| e.config().links.clone()).unwrap_or_default(),
+        excluded: eng.as_ref().map(|e| e.config().excluded.clone()).unwrap_or_default(),
         default_device_name: if is_mobile() { (if cfg!(target_os = "ios") { "iPhone" } else { "Android phone" }).to_string() } else { host },
         default_sync_root: default_root.display().to_string(),
         status: eng.as_ref().map(|e| e.status()),
@@ -216,7 +221,7 @@ async fn configure(state: State<'_, AppState>, app: AppHandle, server_url: Strin
         classets_core::relocate::check_root(&root, app.path().home_dir().ok().as_deref(), &data_dir(&state))?;
     }
     std::fs::create_dir_all(&root).map_err(|e| format!("Can't use that folder: {e}"))?;
-    let config = EngineConfig { server_url, sync_root: root, data_dir: data_dir(&state), device_name: device_name.trim().to_string() };
+    let config = EngineConfig::new(server_url, root, data_dir(&state), device_name.trim().to_string());
     config.save().map_err(err)?;
     stop_loop(&state).await;
     *state.engine.lock().await = Some(Arc::new(make_engine(config).map_err(err)?));
@@ -226,10 +231,10 @@ async fn configure(state: State<'_, AppState>, app: AppHandle, server_url: Strin
 /// Opens the system folder picker. `None` when the person cancels.
 #[cfg(desktop)]
 #[tauri::command]
-async fn choose_folder(app: AppHandle, start: Option<String>) -> Result<Option<String>, String> {
+async fn choose_folder(app: AppHandle, start: Option<String>, title: Option<String>) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
     let (tx, rx) = oneshot::channel();
-    let mut dialog = app.dialog().file().set_title("Choose the Classets folder");
+    let mut dialog = app.dialog().file().set_title(title.as_deref().unwrap_or("Choose the Classets folder"));
     if let Some(dir) = start.map(PathBuf::from) {
         // Open in the folder that holds the current choice, so it shows among its neighbours.
         if let Some(at) = dir.parent().filter(|p| p.is_dir()) {
@@ -285,6 +290,105 @@ async fn move_sync_root(state: State<'_, AppState>, app: AppHandle, sync_root: S
         }
     }
     result
+}
+
+/// Stops syncing, changes the engine's folders with `change` (which saves the new config),
+/// opens a new engine with it and syncs again. Syncing restarts even when `change` fails.
+#[cfg(desktop)]
+async fn reconfigure(
+    state: &AppState,
+    app: &AppHandle,
+    change: impl FnOnce(&Engine) -> Result<EngineConfig, String> + Send + 'static,
+) -> Result<(), String> {
+    let old = engine(state).await?;
+    stop_loop_and_wait(state).await?;
+    let changed = {
+        let _hold = old.hold().await;
+        let eng = old.clone();
+        tauri::async_runtime::spawn_blocking(move || change(&eng)).await.map_err(err)?
+    };
+    let result = match changed {
+        Ok(config) => match make_engine(config) {
+            Ok(e) => {
+                *state.engine.lock().await = Some(Arc::new(e));
+                Ok(())
+            }
+            Err(e) => Err(e.to_string()),
+        },
+        Err(e) => Err(e),
+    };
+    if let Ok(eng) = engine(state).await {
+        if eng.is_paired() {
+            start_loop(app, eng).await;
+        }
+    }
+    result
+}
+
+/// Links a folder anywhere on this computer as the top-level Classets folder `folder`.
+#[cfg(desktop)]
+#[tauri::command]
+async fn link_folder(state: State<'_, AppState>, app: AppHandle, folder: String, path: String) -> Result<(), String> {
+    let folder = folder.trim().to_string();
+    classets_core::roots::check_name(&folder)?;
+    let path = PathBuf::from(path.trim());
+    classets_core::relocate::check_root(&path, app.path().home_dir().ok().as_deref(), &data_dir(&state))?;
+    let eng = engine(&state).await?;
+    let api = eng.api().map_err(err)?;
+    let server = api.folders().await.map_err(|e| format!("Can't reach Classets to check the folder: {e}"))?;
+    if !server.iter().any(|f| f.path.trim_matches('/') == folder) {
+        // A new top-level folder: only owners and admins can make one.
+        let me = api.me().await.map_err(err)?;
+        if !matches!(me.role.as_str(), "owner" | "admin") {
+            return Err(format!("There's no “{folder}” folder you can sync, and only owners and admins can add new top-level folders. Pick an existing folder's name, or ask an admin."));
+        }
+    } else if server.iter().any(|f| f.path.trim_matches('/') == folder && f.mode != "sync") {
+        return Err(format!("“{folder}” is set not to sync on this device. Change it on the web under Devices first."));
+    }
+    let shown = path.display().to_string();
+    let name = folder.clone();
+    reconfigure(&state, &app, move |e| e.link_folder(&name, &path, &server)).await?;
+    push_log(&state, format!("“{folder}” now syncs with {shown}"), true).await;
+    Ok(())
+}
+
+/// Stops syncing a linked folder here; its files stay on disk and in Classets.
+#[cfg(desktop)]
+#[tauri::command]
+async fn unlink_folder(state: State<'_, AppState>, app: AppHandle, folder: String) -> Result<(), String> {
+    let name = folder.clone();
+    reconfigure(&state, &app, move |e| e.unlink_folder(&name)).await?;
+    push_log(&state, format!("“{folder}” no longer syncs on this computer. Its files were kept."), true).await;
+    Ok(())
+}
+
+/// Syncs a folder that was unlinked into the main Classets folder again.
+#[cfg(desktop)]
+#[tauri::command]
+async fn include_folder(state: State<'_, AppState>, app: AppHandle, folder: String) -> Result<(), String> {
+    let name = folder.clone();
+    reconfigure(&state, &app, move |e| e.include_folder(&name)).await?;
+    push_log(&state, format!("“{folder}” syncs into the Classets folder again."), true).await;
+    Ok(())
+}
+
+/// Recent file activity, newest first.
+#[tauri::command]
+async fn activity(state: State<'_, AppState>, limit: Option<usize>) -> Result<Vec<ActivityItem>, String> {
+    Ok(engine(&state).await?.activity(limit.unwrap_or(100)))
+}
+
+/// Files and bytes on this computer per top-level folder.
+#[tauri::command]
+async fn local_folders(state: State<'_, AppState>) -> Result<Vec<LocalFolder>, String> {
+    engine(&state).await?.local_folders().map_err(err)
+}
+
+/// Opens a folder in Finder / Explorer.
+#[tauri::command]
+async fn open_path(app: AppHandle, path: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener().open_path(path, None::<&str>).map_err(err)
 }
 
 #[tauri::command]
@@ -610,6 +714,15 @@ pub fn run() {
             decide_pairing,
             sign_out,
             folder_info,
+            activity,
+            local_folders,
+            open_path,
+            #[cfg(desktop)]
+            link_folder,
+            #[cfg(desktop)]
+            unlink_folder,
+            #[cfg(desktop)]
+            include_folder,
             #[cfg(desktop)]
             choose_folder,
             #[cfg(desktop)]

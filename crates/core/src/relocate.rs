@@ -36,7 +36,7 @@ pub fn folder_info(path: &Path) -> io::Result<FolderInfo> {
 }
 
 /// The absolute form of `p`, resolving symlinks in the part that exists.
-fn resolve(p: &Path) -> PathBuf {
+pub fn resolve(p: &Path) -> PathBuf {
     let abs = if p.is_absolute() {
         p.to_path_buf()
     } else {

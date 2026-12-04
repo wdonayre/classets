@@ -101,6 +101,20 @@ impl Index {
         Ok(())
     }
 
+    /// Forgets every row and waiting change under a top-level folder (it stops syncing here).
+    /// Files on disk and in the cloud are left alone.
+    pub fn forget_folder(&self, top: &str) -> rusqlite::Result<()> {
+        let prefix = format!("{top}/");
+        let n = prefix.chars().count() as i64;
+        for table in ["files", "pending_direct"] {
+            self.conn.execute(
+                &format!("DELETE FROM {table} WHERE path = ?1 OR substr(path, 1, ?3) = ?2"),
+                params![top, prefix, n],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Every row, ordered by path.
     pub fn all(&self) -> rusqlite::Result<Vec<FileRow>> {
         let mut stmt = self

@@ -6,12 +6,14 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use reqwest::{Method, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::crypto::DeviceKey;
 
@@ -114,6 +116,9 @@ pub struct Workspace {
     pub id: serde_json::Value,
     #[serde(default)]
     pub name: String,
+    /// `personal` or `organization` (older servers leave it out).
+    #[serde(default)]
+    pub kind: String,
 }
 
 /// Result of `POST /pair/poll`.
@@ -391,6 +396,8 @@ pub struct ApiClient {
     http: reqwest::Client,
     base: Url,
     auth: Option<DeviceAuth>,
+    /// Counts bytes of the running upload/download (for a progress bar).
+    progress: Option<Arc<AtomicU64>>,
 }
 
 impl ApiClient {
@@ -404,6 +411,7 @@ impl ApiClient {
             http,
             base,
             auth: None,
+            progress: None,
         })
     }
 
@@ -411,6 +419,18 @@ impl ApiClient {
     pub fn with_auth(mut self, auth: DeviceAuth) -> Self {
         self.auth = Some(auth);
         self
+    }
+
+    /// Adds every transferred byte of uploads and downloads to `counter`.
+    pub fn with_progress(mut self, counter: Arc<AtomicU64>) -> Self {
+        self.progress = Some(counter);
+        self
+    }
+
+    fn count(&self, n: usize) {
+        if let Some(c) = &self.progress {
+            c.fetch_add(n as u64, Ordering::Relaxed);
+        }
     }
 
     /// The shared HTTP client.
@@ -730,7 +750,27 @@ impl ApiClient {
             // Presigned PUTs need a length; streaming bodies would otherwise go chunked.
             req = req.header(reqwest::header::CONTENT_LENGTH, len);
         }
-        let resp = req.body(reqwest::Body::from(file)).send().await?;
+        // Read in chunks so the progress counter moves while the bytes go out.
+        let counter = self.progress.clone();
+        let stream = futures_util::stream::unfold(Some(file), move |state| {
+            let counter = counter.clone();
+            async move {
+                let mut f = state?;
+                let mut buf = vec![0u8; 256 * 1024];
+                match f.read(&mut buf).await {
+                    Ok(0) => None,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        if let Some(c) = &counter {
+                            c.fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                        Some((Ok::<_, std::io::Error>(buf), Some(f)))
+                    }
+                    Err(e) => Some((Err(e), None)),
+                }
+            }
+        });
+        let resp = req.body(reqwest::Body::wrap_stream(stream)).send().await?;
         let status = resp.status();
         if status.is_success() {
             Ok(())
@@ -776,6 +816,7 @@ impl ApiClient {
             while let Some(chunk) = resp.chunk().await? {
                 hasher.update(&chunk);
                 file.write_all(&chunk).await.map_err(io_err)?;
+                self.count(chunk.len());
             }
             file.flush().await.map_err(io_err)?;
             file.sync_all().await.map_err(io_err)?;

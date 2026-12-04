@@ -10,7 +10,15 @@ engine.
 > Status: working first version. Desktop sync (upload, download, edits, deletes, conflict
 > copies, revoke with wipe) works end to end against `classets-web`. The same app runs on
 > iOS and Android as a companion: browse, open, upload from the phone, approve devices.
-> Not built yet: direct device-to-device sync, "on demand" placeholders, signed installers.
+> Not built yet: direct sync across the internet, "on demand" placeholders, Apple/Windows code signing.
+
+**Folders anywhere.** Everything syncs into the Classets folder you pick, and any other folder on
+the computer (another drive too) can be linked as a top-level Classets folder (Folders → Add a
+folder…). Classets paths stay the same; only where they live on disk changes
+(`crates/core/src/roots.rs`), so linking, moving or unlinking never uploads again. Unlinking keeps
+the files on disk and in the cloud. A linked folder on a drive that isn't plugged in is left alone
+until it is back (nothing is deleted). Files sitting loose at the top of the Classets folder don't
+sync and show under "Not syncing".
 
 ## Stack
 

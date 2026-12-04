@@ -139,12 +139,12 @@ async fn pair_pull_push() {
     std::fs::create_dir_all(root.path().join("Shared")).unwrap();
     std::fs::write(root.path().join("Shared/mine.txt"), b"x").unwrap();
 
-    let engine = Engine::new(EngineConfig {
-        server_url: base.clone(),
-        sync_root: root.path().to_path_buf(),
-        data_dir: data.path().to_path_buf(),
-        device_name: "TEST-PC".into(),
-    })
+    let engine = Engine::new(EngineConfig::new(
+        base.clone(),
+        root.path().to_path_buf(),
+        data.path().to_path_buf(),
+        "TEST-PC".into(),
+    ))
     .unwrap();
 
     let start = engine.pair_start().await.unwrap();

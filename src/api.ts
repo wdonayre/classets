@@ -1,11 +1,19 @@
 import { invoke } from '@tauri-apps/api/core';
 
 export interface SyncReport { uploaded: number; downloaded: number; deleted: number; conflicts: number; waiting?: number; errors: string[] }
-export interface EngineStatus { paired: boolean; device_id: string | null; last_sync: string | null; last_report: SyncReport | null; last_error: string | null }
-export interface Me { device: { id: string; name: string; status: string; kind: string }; user: { id: number; name: string; email: string }; workspace: { id: number; name: string }; role: string }
+export interface SyncProgress { active: boolean; phase: '' | 'checking' | 'downloading' | 'uploading'; files_total: number; files_done: number; bytes_total: number; bytes_done: number; current: string | null }
+export interface NotSynced { path: string; reason: string }
+export interface EngineStatus {
+    paired: boolean; device_id: string | null; last_sync: string | null; last_report: SyncReport | null; last_error: string | null;
+    progress: SyncProgress; not_synced: NotSynced[]; offline: string[];
+}
+export interface ActivityItem { at: string; kind: 'uploaded' | 'downloaded' | 'removed' | 'deleted' | 'conflict' | 'linked' | 'unlinked'; path: string; size: number }
+export interface LocalFolder { folder: string; files: number; bytes: number }
+export interface Link { folder: string; path: string }
+export interface Me { device: { id: string; name: string; status: string; kind: string }; user: { id: number; name: string; email: string }; workspace: { id: number; name: string; kind?: string }; role: string }
 export interface UiState {
     starting: boolean; configured: boolean; paired: boolean; syncing: boolean; paused: boolean; os: string; mobile: boolean;
-    server_url: string | null; device_name: string | null; sync_root: string | null;
+    server_url: string | null; device_name: string | null; sync_root: string | null; links: Link[]; excluded: string[];
     default_device_name: string; default_sync_root: string;
     status: EngineStatus | null; me: Me | null; log: { at: string; text: string; ok: boolean }[];
 }
@@ -23,7 +31,13 @@ export interface Prefs { version: string; autostart: boolean; updates_available:
 export interface FolderInfo { exists: boolean; items: number }
 
 export const api = {
-    chooseFolder: (start: string | null) => invoke<string | null>('choose_folder', { start }),
+    chooseFolder: (start: string | null, title?: string) => invoke<string | null>('choose_folder', { start, title: title ?? null }),
+    activity: (limit = 100) => invoke<ActivityItem[]>('activity', { limit }),
+    localFolders: () => invoke<LocalFolder[]>('local_folders'),
+    linkFolder: (folder: string, path: string) => invoke<void>('link_folder', { folder, path }),
+    unlinkFolder: (folder: string) => invoke<void>('unlink_folder', { folder }),
+    includeFolder: (folder: string) => invoke<void>('include_folder', { folder }),
+    openPath: (path: string) => invoke<void>('open_path', { path }),
     folderInfo: (path: string) => invoke<FolderInfo>('folder_info', { path }),
     moveSyncRoot: (syncRoot: string) => invoke<void>('move_sync_root', { syncRoot }),
     prefs: () => invoke<Prefs>('prefs'),

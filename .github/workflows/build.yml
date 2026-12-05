@@ -7,6 +7,8 @@
 # Pushing a tag like `app-v0.5.0` builds that version and puts the installers on a draft
 # GitHub Release, with `latest.json` (the update feed). Publishing the draft is what sends the
 # update to everyone: the app reads releases/latest/download/latest.json.
+# The release also carries copies with fixed names (Classets-macos-universal.dmg, ...), which the
+# Download buttons on getclassets.com point at, so publishing also updates the website's downloads.
 #
 # Update files are signed only when the repo has the secrets TAURI_SIGNING_PRIVATE_KEY and
 # TAURI_SIGNING_PRIVATE_KEY_PASSWORD (made with `pnpm tauri signer generate`). Without them the
@@ -133,6 +135,18 @@ jobs:
           mkdir release
           find installers -type f -exec mv {} release/ \;
           ls -la release
+      - name: Add copies with fixed names (for the website's Download buttons)
+        # getclassets.com links to releases/latest/download/<fixed name>, so publishing a release
+        # moves every Download button to it without touching the website.
+        run: |
+          shopt -s nullglob
+          copy() { for f in release/$1; do cp "$f" "release/$2"; echo "$f -> $2"; return 0; done; echo "no $1"; }
+          copy '*_universal.dmg'      Classets-macos-universal.dmg
+          copy '*-setup.exe'          Classets-windows-x64-setup.exe
+          copy '*_en-US.msi'          Classets-windows-x64.msi
+          copy '*.AppImage'           Classets-linux-x86_64.AppImage
+          copy '*_amd64.deb'          Classets-linux-amd64.deb
+          copy '*.x86_64.rpm'         Classets-linux-x86_64.rpm
       - name: Write the update feed (latest.json)
         run: |
           python3 - <<'PY'
